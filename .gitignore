@@ -1,0 +1,22 @@
+# build outputs
+/build/
+/dist/
+/third_party/
+*.o
+*.obj
+
+# local preview state, captures and staging
+/.capture/
+/save/
+*.bmp
+
+# Rust prototype build outputs
+/rust/**/target/
+
+# editor and OS noise
+/.vscode/
+/.idea/
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

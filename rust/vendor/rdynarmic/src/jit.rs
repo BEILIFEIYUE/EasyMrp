@@ -1,0 +1,9884 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+pub use crate::interface::a32::a32::Jit as A32Jit;
+pub use crate::interface::a64::a64::Jit as A64Jit;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+use crate::interface::a32::config::{
+    UserCallbacks as A32UserCallbacks, UserConfig as A32UserConfig,
+};
+#[cfg(all(test, target_arch = "x86_64"))]
+use crate::interface::a64::config::{
+    DataCacheOperation as A64DataCacheOperation, Exception as A64Exception,
+    InstructionCacheOperation as A64InstructionCacheOperation, UserCallbacks as A64UserCallbacks,
+    UserConfig as A64UserConfig,
+};
+#[cfg(all(test, target_arch = "x86_64"))]
+use crate::interface::halt_reason::HaltReason;
+#[cfg(all(test, target_arch = "x86_64"))]
+use crate::interface::optimization_flags::OptimizationFlag;
+#[cfg(all(test, target_arch = "x86_64"))]
+use crate::ir::location::LocationDescriptor;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+use crate::backend::x64::a64_interface::{
+    exclusive_read_32_trampoline, exclusive_write_32_trampoline, JitInner,
+};
+#[cfg(all(test, target_arch = "x86_64"))]
+use crate::backend::x64::a64_jitstate::A64JitState;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use crate::backend::x64::a64_interface::a64_block_entry_trace_hook;
+
+pub(crate) fn block_count_range() -> Option<(u32, u32)> {
+    use std::sync::OnceLock;
+    static RANGE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let raw = crate::debug_env_var!("RUZU_BLOCK_COUNT_PC").ok()?;
+        let mut parts = raw.splitn(2, '-');
+        let lo = u32::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok()?;
+        let hi = u32::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok()?;
+        Some((lo, hi))
+    })
+}
+
+/// Atomic per-core counters keyed by emulator core index (0..=15 supported).
+pub(crate) fn block_count_counters() -> &'static [std::sync::atomic::AtomicU64; 16] {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::OnceLock;
+    static COUNTERS: OnceLock<[AtomicU64; 16]> = OnceLock::new();
+    COUNTERS.get_or_init(|| {
+        [
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        ]
+    })
+}
+
+/// `RUZU_BLOCK_PROLOGUE_COUNT_PC=0xLO-0xHI` — bypass FAST_DISPATCH chaining
+/// by emitting an inline `lock inc` at every block prologue whose entry PC
+/// is in the range. Counter address is fixed per emulator core at JIT-emit
+/// time. Reveals which cores are actively executing guest code in a PC
+/// window, which slow-path and cold-entry probes cannot.
+pub fn block_prologue_count_range() -> Option<(u32, u32)> {
+    use std::sync::OnceLock;
+    static RANGE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let raw = crate::debug_env_var!("RUZU_BLOCK_PROLOGUE_COUNT_PC").ok()?;
+        let mut parts = raw.splitn(2, '-');
+        let lo = u32::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok()?;
+        let hi = u32::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok()?;
+        Some((lo, hi))
+    })
+}
+
+/// Per-core block-prologue hit counters. Public so the JIT can take a stable
+/// `*const AtomicU64` address per slot at emit-time.
+pub fn block_prologue_counters() -> &'static [std::sync::atomic::AtomicU64; 16] {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::OnceLock;
+    static COUNTERS: OnceLock<[AtomicU64; 16]> = OnceLock::new();
+    COUNTERS.get_or_init(|| {
+        [
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        ]
+    })
+}
+
+/// `RUZU_BLOCK_PROLOGUE_TOP_PC=0xLO-0xHI` — like
+/// `RUZU_BLOCK_PROLOGUE_COUNT_PC`, but keeps one per-core counter per A32 block
+/// entry PC. The emitted code increments the PC-specific counter directly, so
+/// this remains useful when direct block linking bypasses the dispatcher.
+pub fn block_prologue_top_range() -> Option<(u32, u32)> {
+    use std::sync::OnceLock;
+    static RANGE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let raw = crate::debug_env_var!("RUZU_BLOCK_PROLOGUE_TOP_PC").ok()?;
+        let mut parts = raw.splitn(2, '-');
+        let lo = u32::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok()?;
+        let hi = u32::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok()?;
+        Some((lo, hi))
+    })
+}
+
+fn block_prologue_top_entries() -> &'static Mutex<HashMap<u32, Box<[AtomicU64; 16]>>> {
+    static ENTRIES: OnceLock<Mutex<HashMap<u32, Box<[AtomicU64; 16]>>>> = OnceLock::new();
+    ENTRIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns a stable counter address for `(pc, core)` when top-PC prologue
+/// counting is enabled for the PC range. Called at JIT emit time, never from
+/// generated guest code.
+pub fn block_prologue_top_counter(pc: u32, core: usize) -> Option<u64> {
+    let (lo, hi) = block_prologue_top_range()?;
+    if pc < lo || pc >= hi {
+        return None;
+    }
+    let core = core.min(15);
+    let mut entries = block_prologue_top_entries().lock().ok()?;
+    let counters = entries
+        .entry(pc)
+        .or_insert_with(|| Box::new(std::array::from_fn(|_| AtomicU64::new(0))));
+    Some(&counters[core] as *const AtomicU64 as u64)
+}
+
+fn block_prologue_top_limit() -> usize {
+    use std::sync::OnceLock;
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::debug_env_var!("RUZU_BLOCK_PROLOGUE_TOP_N")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(32)
+            .clamp(1, 512)
+    })
+}
+
+/// `RUZU_FIRST_PCS_PER_CORE=N` — capture the first N distinct block-entry
+/// PCs observed per emulator core, recorded at cold-entry trace time
+/// (`a64_trace_block_entry`). No eprintln; written to in-memory atomics
+/// so the multi-core race timing window stays intact. Dump via
+/// `first_pcs_per_core_summary_string()`.
+const FIRST_PCS_MAX: usize = 4096;
+
+fn first_pcs_capacity() -> usize {
+    use std::sync::OnceLock;
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        crate::debug_env_var!("RUZU_FIRST_PCS_PER_CORE")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(FIRST_PCS_MAX)
+    })
+}
+
+fn first_pcs_buffers() -> &'static [[std::sync::atomic::AtomicU64; FIRST_PCS_MAX]; 16] {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::OnceLock;
+    // Heap-boxed: [AtomicU64; 4096] * 16 = 512 KB; constructing on the
+    // stack first (the natural OnceLock init) blows the default 256 KB
+    // worker-thread stack and SIGSEGVs.
+    static BUFS: OnceLock<Box<[[AtomicU64; FIRST_PCS_MAX]; 16]>> = OnceLock::new();
+    BUFS.get_or_init(|| {
+        let mut v: Vec<[AtomicU64; FIRST_PCS_MAX]> = Vec::with_capacity(16);
+        for _ in 0..16 {
+            v.push(std::array::from_fn(|_| AtomicU64::new(0)));
+        }
+        let boxed: Box<[[AtomicU64; FIRST_PCS_MAX]; 16]> =
+            v.into_boxed_slice().try_into().unwrap_or_else(|_| {
+                // Should be impossible — we just pushed exactly 16.
+                panic!("first_pcs_buffers: vec→array conversion failed");
+            });
+        boxed
+    })
+}
+
+fn first_pcs_lengths() -> &'static [std::sync::atomic::AtomicUsize; 16] {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::OnceLock;
+    static LENS: OnceLock<[AtomicUsize; 16]> = OnceLock::new();
+    LENS.get_or_init(|| std::array::from_fn(|_| AtomicUsize::new(0)))
+}
+
+/// Record a block-entry PC for the given core. Skips writing when the new
+/// PC equals the most recently captured one (cheap consecutive-dedup) so the
+/// fixed-cap buffer doesn't fill up with `0xADDR ×N` from a hot self-cold-
+/// entered loop. Not a full dedup — non-adjacent repeats still appear.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn record_first_pc(core_index: usize, pc: u64) {
+    let cap = first_pcs_capacity();
+    if cap == 0 {
+        return;
+    }
+    let idx = core_index.min(15);
+    let len_atom = &first_pcs_lengths()[idx];
+    let bufs = first_pcs_buffers();
+    let cur = len_atom.load(std::sync::atomic::Ordering::Relaxed);
+    if cur > 0 && cur <= cap {
+        let last = bufs[idx][cur - 1].load(std::sync::atomic::Ordering::Relaxed);
+        if last == pc {
+            return;
+        }
+    }
+    let pos = len_atom.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if pos < cap {
+        bufs[idx][pos].store(pc, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Dump the captured first-N-PCs-per-core ring buffers as a string.
+pub fn first_pcs_per_core_summary_string() -> String {
+    use std::fmt::Write;
+    let cap = first_pcs_capacity();
+    if cap == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(4096);
+    out.push_str("[FIRST_PCS_PER_CORE] (cap=");
+    let _ = write!(out, "{}", cap);
+    out.push_str(", entries are first-seen, may include duplicates):");
+    let lens = first_pcs_lengths();
+    let bufs = first_pcs_buffers();
+    let mut any = false;
+    for i in 0..16 {
+        let len = lens[i].load(std::sync::atomic::Ordering::Relaxed).min(cap);
+        if len == 0 {
+            continue;
+        }
+        any = true;
+        let _ = write!(out, "\n  core={} ({} pcs):", i, len);
+        for j in 0..len {
+            let pc = bufs[i][j].load(std::sync::atomic::Ordering::Relaxed);
+            if j % 8 == 0 {
+                out.push_str("\n    ");
+            }
+            let _ = write!(out, "0x{:08X} ", pc);
+        }
+    }
+    if !any {
+        out.push_str("\n  (no entries)");
+    }
+    out
+}
+
+/// String form of the per-core block-prologue counter snapshot. Mirrors
+/// `block_count_summary_string()` shape; safe to call from any thread.
+pub fn block_prologue_count_summary_string() -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(256);
+    if block_prologue_count_range().is_none() {
+        return out;
+    }
+    out.push_str("[BLOCK_PROLOGUE_COUNT_SUMMARY] hits per emulator core in PC range:");
+    let mut any = false;
+    for (i, c) in block_prologue_counters().iter().enumerate() {
+        let v = c.load(std::sync::atomic::Ordering::Relaxed);
+        if v > 0 {
+            let _ = write!(out, "\n  core={}: {}", i, v);
+            any = true;
+        }
+    }
+    if !any {
+        out.push_str("\n  (no hits)");
+    }
+    out
+}
+
+/// String form of the hottest A32 block-entry PCs observed by the
+/// PC-specific prologue counters.
+pub fn block_prologue_top_summary_string() -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(2048);
+    if block_prologue_top_range().is_none() {
+        return out;
+    }
+
+    let Ok(entries) = block_prologue_top_entries().lock() else {
+        out.push_str("[BLOCK_PROLOGUE_TOP_SUMMARY] unavailable: lock poisoned");
+        return out;
+    };
+
+    let mut rows: Vec<(u64, u32, [u64; 16])> = entries
+        .iter()
+        .map(|(&pc, counters)| {
+            let per_core = std::array::from_fn(|index| counters[index].load(Ordering::Relaxed));
+            let total = per_core.iter().sum();
+            (total, pc, per_core)
+        })
+        .filter(|(total, _, _)| *total > 0)
+        .collect();
+    rows.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let _ = write!(
+        out,
+        "[BLOCK_PROLOGUE_TOP_SUMMARY] top {} A32 block PCs:",
+        block_prologue_top_limit()
+    );
+    if rows.is_empty() {
+        out.push_str("\n  (no hits)");
+        return out;
+    }
+
+    for (rank, (total, pc, per_core)) in rows
+        .into_iter()
+        .take(block_prologue_top_limit())
+        .enumerate()
+    {
+        let _ = write!(out, "\n  #{:02} pc=0x{:08X} total={}", rank + 1, pc, total);
+        for (core, value) in per_core.into_iter().enumerate() {
+            if value > 0 {
+                let _ = write!(out, " c{}={}", core, value);
+            }
+        }
+    }
+    out
+}
+
+/// Public — prints the counter snapshot. Call from a signal handler or
+/// at-exit hook.
+pub fn dump_block_count_summary() {
+    if block_count_range().is_none() {
+        return;
+    }
+    eprintln!("{}", block_count_summary_string());
+}
+
+/// String form of the block-count snapshot, suitable for writing to a
+/// log file when stderr is being flooded.
+pub fn block_count_summary_string() -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(256);
+    if block_count_range().is_none() {
+        return out;
+    }
+    out.push_str("[BLOCK_COUNT_SUMMARY] hits per emulator core in PC range:");
+    let counters = block_count_counters();
+    let mut any = false;
+    for (i, c) in counters.iter().enumerate() {
+        let v = c.load(std::sync::atomic::Ordering::Relaxed);
+        if v > 0 {
+            let _ = write!(out, "\n  core={}: {}", i, v);
+            any = true;
+        }
+    }
+    if !any {
+        out.push_str("\n  (no hits)");
+    }
+    out
+}
+
+pub fn a32_pc_trace_target() -> Option<u64> {
+    use std::sync::OnceLock;
+    static T: OnceLock<Option<u64>> = OnceLock::new();
+    *T.get_or_init(|| {
+        crate::debug_env_var!("RUZU_A32_PC_TRACE").ok().and_then(|s| {
+            let s = s.trim();
+            let s = s
+                .strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .unwrap_or(s);
+            u64::from_str_radix(s, 16).ok()
+        })
+    })
+}
+
+/// Aggregated capture state: per-(r6 value) hit counts + last seen GPR snapshot.
+#[cfg(target_arch = "x86_64")]
+struct A32PcTraceAgg {
+    total: u64,
+    by_tag: std::collections::HashMap<u64, u64>,
+    by_tag_r0_r1: std::collections::HashMap<(u64, u32, u32), u64>,
+    by_tag_r2: std::collections::HashMap<(u64, u32), u64>,
+    sum_r2_by_tag: std::collections::HashMap<u64, u64>,
+    by_tag_abs0: std::collections::HashMap<(u64, u64), u64>,
+    by_r6: std::collections::HashMap<u32, u64>,
+    by_r0: std::collections::HashMap<u32, u64>,
+    by_r0_lr: std::collections::HashMap<(u32, u32), u64>,
+    by_filtered_args: std::collections::HashMap<(u32, u32, u32, u32, u32, u32, u32), u64>,
+    last: [u32; 16],
+}
+
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_agg() -> &'static std::sync::Mutex<A32PcTraceAgg> {
+    use std::sync::OnceLock;
+    static AGG: OnceLock<std::sync::Mutex<A32PcTraceAgg>> = OnceLock::new();
+    AGG.get_or_init(|| {
+        std::sync::Mutex::new(A32PcTraceAgg {
+            total: 0,
+            by_tag: std::collections::HashMap::new(),
+            by_tag_r0_r1: std::collections::HashMap::new(),
+            by_tag_r2: std::collections::HashMap::new(),
+            sum_r2_by_tag: std::collections::HashMap::new(),
+            by_tag_abs0: std::collections::HashMap::new(),
+            by_r6: std::collections::HashMap::new(),
+            by_r0: std::collections::HashMap::new(),
+            by_r0_lr: std::collections::HashMap::new(),
+            by_filtered_args: std::collections::HashMap::new(),
+            last: [0u32; 16],
+        })
+    })
+}
+
+/// Optional LR filter for A32_PC_TRACE argument aggregation.
+///
+/// `RUZU_A32_PC_TRACE_LR_FILTER=0xLR` records the most common
+/// `(r0, r1, r2, r3, r4, r5, lr)` tuples for calls that return to LR. This is
+/// useful for PLT/helper targets such as `__aeabi_ldivmod`, where the caller
+/// PC identifies the site and the arguments are the real signal.
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_lr_filter() -> Option<u32> {
+    use std::sync::OnceLock;
+    static LR: OnceLock<Option<u32>> = OnceLock::new();
+    *LR.get_or_init(|| {
+        crate::debug_env_var!("RUZU_A32_PC_TRACE_LR_FILTER")
+            .ok()
+            .and_then(|s| {
+                let s = s.trim();
+                let s = s
+                    .strip_prefix("0x")
+                    .or_else(|| s.strip_prefix("0X"))
+                    .unwrap_or(s);
+                u32::from_str_radix(s, 16).ok()
+            })
+    })
+}
+
+/// Optional comma-separated IR instruction indices where the A32 PC trace hook
+/// should also be emitted after the instruction in the traced block.
+pub fn a32_pc_trace_after_insts() -> &'static Vec<usize> {
+    use std::sync::OnceLock;
+    static INSTS: OnceLock<Vec<usize>> = OnceLock::new();
+    INSTS.get_or_init(|| {
+        crate::debug_env_var!("RUZU_A32_PC_TRACE_AFTER_INST")
+            .ok()
+            .map(|spec| {
+                spec.split(',')
+                    .filter_map(|raw| raw.trim().parse::<usize>().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Optional guest-memory probe spec from RUZU_A32_PC_TRACE_MEM:
+/// "BASEREG+OFF[,...]" where BASEREG is r0..r15 (e.g. "r8+0x54,r8+0x40").
+/// Read via fastmem_base (passed from the JIT's R13) so we see live object state.
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_mem_probes() -> &'static Vec<(usize, i64)> {
+    use std::sync::OnceLock;
+    static P: OnceLock<Vec<(usize, i64)>> = OnceLock::new();
+    P.get_or_init(|| {
+        let mut v = Vec::new();
+        if let Ok(spec) = crate::debug_env_var!("RUZU_A32_PC_TRACE_MEM") {
+            for tok in spec.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                // form: rN+0xOFF or rN-0xOFF
+                let (reg_s, sign, off_s) = if let Some(i) = tok.find('+') {
+                    (&tok[..i], 1i64, &tok[i + 1..])
+                } else if let Some(i) = tok.find('-') {
+                    (&tok[..i], -1i64, &tok[i + 1..])
+                } else {
+                    (tok, 1i64, "0")
+                };
+                let reg = reg_s.trim().trim_start_matches('r').parse::<usize>().ok();
+                let off = {
+                    let o = off_s.trim();
+                    let o = o
+                        .strip_prefix("0x")
+                        .or_else(|| o.strip_prefix("0X"))
+                        .unwrap_or(o);
+                    i64::from_str_radix(o, 16)
+                        .ok()
+                        .or_else(|| off_s.trim().parse::<i64>().ok())
+                };
+                if let (Some(reg), Some(off)) = (reg, off) {
+                    if reg < 16 {
+                        v.push((reg, sign * off));
+                    }
+                }
+            }
+        }
+        v
+    })
+}
+
+/// Optional comma-separated absolute guest-memory probes from
+/// RUZU_A32_PC_TRACE_ABS_MEM: "ADDR[:SIZE][,...]".
+///
+/// SIZE currently accepts 4 or 8 bytes and defaults to 8. Values are read
+/// directly from fastmem at the same hook point as the GPR snapshot, which lets
+/// us distinguish "guest memory changed" from "the emitted load/register state
+/// is corrupt" without adding per-SVC dumps.
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_abs_mem_probes() -> &'static Vec<(u64, usize)> {
+    use std::sync::OnceLock;
+    static P: OnceLock<Vec<(u64, usize)>> = OnceLock::new();
+    P.get_or_init(|| {
+        let mut v = Vec::new();
+        if let Ok(spec) = crate::debug_env_var!("RUZU_A32_PC_TRACE_ABS_MEM") {
+            for tok in spec.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let (addr_s, size_s) = tok.split_once(':').unwrap_or((tok, "8"));
+                let parse_hex_or_dec = |raw: &str| {
+                    let raw = raw.trim();
+                    let raw_hex = raw
+                        .strip_prefix("0x")
+                        .or_else(|| raw.strip_prefix("0X"))
+                        .unwrap_or(raw);
+                    u64::from_str_radix(raw_hex, 16)
+                        .ok()
+                        .or_else(|| raw.parse::<u64>().ok())
+                };
+                let Some(addr) = parse_hex_or_dec(addr_s) else {
+                    continue;
+                };
+                let size = size_s.trim().parse::<usize>().unwrap_or(8);
+                if matches!(size, 4 | 8) {
+                    v.push((addr & 0xFFFF_FFFF, size));
+                }
+            }
+        }
+        v
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_first_hits() -> u64 {
+    use std::sync::OnceLock;
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        crate::debug_env_var!("RUZU_A32_PC_TRACE_FIRST_HITS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn parse_optional_u32_env(name: &str) -> Option<u32> {
+    crate::debug_env::var(name).ok().and_then(|s| {
+        let s = s.trim();
+        let s = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
+        u32::from_str_radix(s, 16)
+            .ok()
+            .or_else(|| s.parse::<u32>().ok())
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_match_r0() -> Option<u32> {
+    use std::sync::OnceLock;
+    static VALUE: OnceLock<Option<u32>> = OnceLock::new();
+    *VALUE.get_or_init(|| parse_optional_u32_env("RUZU_A32_PC_TRACE_MATCH_R0"))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_match_r1() -> Option<u32> {
+    use std::sync::OnceLock;
+    static VALUE: OnceLock<Option<u32>> = OnceLock::new();
+    *VALUE.get_or_init(|| parse_optional_u32_env("RUZU_A32_PC_TRACE_MATCH_R1"))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_match_r2() -> Option<u32> {
+    use std::sync::OnceLock;
+    static VALUE: OnceLock<Option<u32>> = OnceLock::new();
+    *VALUE.get_or_init(|| parse_optional_u32_env("RUZU_A32_PC_TRACE_MATCH_R2"))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_match_r3() -> Option<u32> {
+    use std::sync::OnceLock;
+    static VALUE: OnceLock<Option<u32>> = OnceLock::new();
+    *VALUE.get_or_init(|| parse_optional_u32_env("RUZU_A32_PC_TRACE_MATCH_R3"))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_match_r10() -> Option<u32> {
+    use std::sync::OnceLock;
+    static VALUE: OnceLock<Option<u32>> = OnceLock::new();
+    *VALUE.get_or_init(|| parse_optional_u32_env("RUZU_A32_PC_TRACE_MATCH_R10"))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_match_r11() -> Option<u32> {
+    use std::sync::OnceLock;
+    static VALUE: OnceLock<Option<u32>> = OnceLock::new();
+    *VALUE.get_or_init(|| parse_optional_u32_env("RUZU_A32_PC_TRACE_MATCH_R11"))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_match_log_limit() -> u64 {
+    use std::sync::OnceLock;
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        crate::debug_env_var!("RUZU_A32_PC_TRACE_MATCH_LIMIT")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(64)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn a32_pc_trace_match_count() -> &'static std::sync::atomic::AtomicU64 {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &COUNT
+}
+
+/// Called from JIT-emitted code at block entry for the target PC.
+/// `jit_state_ptr` = A32JitState (R15); `fastmem_base` = R13 (guest→host base).
+/// Reads the 16 GPRs, tallies r0/r6, and (if RUZU_A32_PC_TRACE_MEM set) reads
+/// guest memory at [rN+off] via fastmem_base. Buffered aggregate; no per-hit I/O.
+#[cfg(target_arch = "x86_64")]
+pub(crate) extern "C" fn a32_pc_trace_hook(jit_state_ptr: u64, fastmem_base: u64, tag: u64) {
+    if a32_pc_trace_target().is_none() {
+        return;
+    }
+    // The x64 and arm64 backends intentionally mirror their upstream JitState
+    // layouts, which are not identical. Read the active host backend layout.
+    #[cfg(target_arch = "aarch64")]
+    let state =
+        unsafe { &*(jit_state_ptr as *const crate::backend::arm64::jit_state::A32JitState) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let state =
+        unsafe { &*(jit_state_ptr as *const crate::backend::x64::a32_jitstate::A32JitState) };
+    #[cfg(target_arch = "aarch64")]
+    let regs = &state.regs;
+    #[cfg(not(target_arch = "aarch64"))]
+    let regs = &state.reg;
+    #[cfg(target_arch = "aarch64")]
+    let ext_regs = &state.ext_regs.0;
+    #[cfg(not(target_arch = "aarch64"))]
+    let ext_regs = &state.ext_reg;
+    let r0 = regs[0];
+    let r1 = regs[1];
+    let r6 = regs[6];
+    let lr = regs[14];
+
+    let match_r0 = a32_pc_trace_match_r0();
+    let match_r1 = a32_pc_trace_match_r1();
+    let match_r2 = a32_pc_trace_match_r2();
+    let match_r3 = a32_pc_trace_match_r3();
+    let match_r10 = a32_pc_trace_match_r10();
+    let match_r11 = a32_pc_trace_match_r11();
+    let r0_matches = match_r0.is_some_and(|expected| expected == r0);
+    let r1_matches = match_r1.is_some_and(|expected| expected == r1);
+    let r2_matches = match_r2.is_some_and(|expected| expected == regs[2]);
+    let r3_matches = match_r3.is_some_and(|expected| expected == regs[3]);
+    let r10_matches = match_r10.is_some_and(|expected| expected == regs[10]);
+    let r11_matches = match_r11.is_some_and(|expected| expected == regs[11]);
+    if r0_matches || r1_matches || r2_matches || r3_matches || r10_matches || r11_matches {
+        let hit = a32_pc_trace_match_count().fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if hit <= a32_pc_trace_match_log_limit() || hit.is_power_of_two() {
+            log::warn!(
+                "[A32_PC_MATCH] hit={} tag=0x{:08X} r0=0x{:08X} r1=0x{:08X} r2=0x{:08X} r3=0x{:08X} r4=0x{:08X} r5=0x{:08X} r6=0x{:08X} r7=0x{:08X} r8=0x{:08X} r9=0x{:08X} r10=0x{:08X} r11=0x{:08X} lr=0x{:08X}",
+                hit,
+                tag as u32,
+                regs[0],
+                regs[1],
+                regs[2],
+                regs[3],
+                regs[4],
+                regs[5],
+                regs[6],
+                regs[7],
+                regs[8],
+                regs[9],
+                regs[10],
+                regs[11],
+                regs[14],
+            );
+            log::warn!(
+                "[A32_FP_STATE] hit={} tag=0x{:08X} upper=0x{:08X} s0=0x{:08X} s4=0x{:08X} s5=0x{:08X} s10=0x{:08X} s12=0x{:08X} s13=0x{:08X} s15=0x{:08X}",
+                hit,
+                tag as u32,
+                state.upper_location_descriptor,
+                ext_regs[0],
+                ext_regs[4],
+                ext_regs[5],
+                ext_regs[10],
+                ext_regs[12],
+                ext_regs[13],
+                ext_regs[15],
+            );
+        }
+    }
+
+    // Read guest-memory probes via fastmem base (zero-extend guest vaddr).
+    let probes = a32_pc_trace_mem_probes();
+    let mut mem_vals: Vec<(usize, i64, u32)> = Vec::new();
+    let abs_probes = a32_pc_trace_abs_mem_probes();
+    let mut abs_vals: Vec<(u64, usize, u64)> = Vec::new();
+    if fastmem_base != 0 {
+        for &(reg, off) in probes.iter() {
+            let gaddr = (regs[reg] as i64).wrapping_add(off) as u64 & 0xFFFF_FFFF;
+            let host = fastmem_base.wrapping_add(gaddr) as *const u32;
+            // SAFETY: fastmem arena is mapped (PROT_NONE for unmapped pages → could
+            // fault). Guard against obviously-bad guest addrs.
+            let val = if gaddr >= 0x1000 {
+                unsafe { host.read_volatile() }
+            } else {
+                0xDEAD_0000
+            };
+            mem_vals.push((reg, off, val));
+        }
+        for &(gaddr, size) in abs_probes.iter() {
+            let host = fastmem_base.wrapping_add(gaddr) as *const u8;
+            let val = if gaddr >= 0x1000 {
+                unsafe {
+                    match size {
+                        4 => (host as *const u32).read_volatile() as u64,
+                        8 => (host as *const u64).read_volatile(),
+                        _ => 0xBAD0_0000_0000_0000,
+                    }
+                }
+            } else {
+                0xDEAD_0000_0000_0000
+            };
+            abs_vals.push((gaddr, size, val));
+        }
+    }
+
+    let mut g = match a32_pc_trace_agg().lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    g.total += 1;
+    *g.by_tag.entry(tag).or_insert(0) += 1;
+    *g.by_tag_r0_r1.entry((tag, regs[0], regs[1])).or_insert(0) += 1;
+    *g.by_tag_r2.entry((tag, regs[2])).or_insert(0) += 1;
+    *g.sum_r2_by_tag.entry(tag).or_insert(0) += regs[2] as u64;
+    if let Some((_, _, val)) = abs_vals.first() {
+        *g.by_tag_abs0.entry((tag, *val)).or_insert(0) += 1;
+    }
+    *g.by_r6.entry(r6).or_insert(0) += 1;
+    *g.by_r0.entry(r0).or_insert(0) += 1;
+    *g.by_r0_lr.entry((r0, lr)).or_insert(0) += 1;
+    if a32_pc_trace_lr_filter().is_some_and(|target_lr| target_lr == lr) {
+        *g.by_filtered_args
+            .entry((regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], lr))
+            .or_insert(0) += 1;
+    }
+    g.last = *regs;
+    if g.total <= a32_pc_trace_first_hits() || g.total % 500 == 0 {
+        let mut r6v: Vec<(u32, u64)> = g.by_r6.iter().map(|(k, v)| (*k, *v)).collect();
+        r6v.sort_by(|a, b| b.1.cmp(&a.1));
+        let top_r6: Vec<String> = r6v
+            .iter()
+            .take(5)
+            .map(|(k, v)| format!("r6=0x{:X}:{}", k, v))
+            .collect();
+        let mut r0v: Vec<(u32, u64)> = g.by_r0.iter().map(|(k, v)| (*k, *v)).collect();
+        r0v.sort_by(|a, b| b.1.cmp(&a.1));
+        let top_r0: Vec<String> = r0v
+            .iter()
+            .take(5)
+            .map(|(k, v)| format!("r0=0x{:X}:{}", k, v))
+            .collect();
+        let mut r0_lrv: Vec<((u32, u32), u64)> = g.by_r0_lr.iter().map(|(k, v)| (*k, *v)).collect();
+        r0_lrv.sort_by(|a, b| b.1.cmp(&a.1));
+        let top_r0_lr: Vec<String> = r0_lrv
+            .iter()
+            .take(6)
+            .map(|((r0, lr), v)| format!("r0=0x{:X}/lr=0x{:X}:{}", r0, lr, v))
+            .collect();
+        let mut argsv: Vec<((u32, u32, u32, u32, u32, u32, u32), u64)> =
+            g.by_filtered_args.iter().map(|(k, v)| (*k, *v)).collect();
+        argsv.sort_by(|a, b| b.1.cmp(&a.1));
+        let top_args: Vec<String> = argsv
+            .iter()
+            .take(5)
+            .map(|((r0, r1, r2, r3, r4, r5, lr), v)| {
+                format!(
+                    "r0=0x{:X}/r1=0x{:X}/r2=0x{:X}/r3=0x{:X}/r4=0x{:X}/r5=0x{:X}/lr=0x{:X}:{}",
+                    r0, r1, r2, r3, r4, r5, lr, v
+                )
+            })
+            .collect();
+        let mut tagv: Vec<(u64, u64)> = g.by_tag.iter().map(|(k, v)| (*k, *v)).collect();
+        tagv.sort_by(|a, b| a.0.cmp(&b.0));
+        let tags: Vec<String> = tagv
+            .iter()
+            .map(|(tag, v)| {
+                if *tag == u64::MAX {
+                    format!("entry:{}", v)
+                } else {
+                    format!("inst{}:{}", tag, v)
+                }
+            })
+            .collect();
+        let mut tag_argsv: Vec<((u64, u32, u32), u64)> =
+            g.by_tag_r0_r1.iter().map(|(k, v)| (*k, *v)).collect();
+        tag_argsv.sort_by(|a, b| b.1.cmp(&a.1));
+        let tag_args: Vec<String> = tag_argsv
+            .iter()
+            .take(10)
+            .map(|((tag, r0, r1), v)| {
+                let label = if *tag == u64::MAX {
+                    "entry".to_string()
+                } else {
+                    format!("inst{}", tag)
+                };
+                format!("{}:r0=0x{:X}/r1=0x{:X}:{}", label, r0, r1, v)
+            })
+            .collect();
+        let mut tag_r2v: Vec<((u64, u32), u64)> =
+            g.by_tag_r2.iter().map(|(k, v)| (*k, *v)).collect();
+        tag_r2v.sort_by(|a, b| b.1.cmp(&a.1));
+        let tag_r2: Vec<String> = tag_r2v
+            .iter()
+            .take(10)
+            .map(|((tag, r2), v)| {
+                let label = if *tag == u64::MAX {
+                    "entry".to_string()
+                } else {
+                    format!("inst{}", tag)
+                };
+                format!("{}:r2=0x{:X}:{}", label, r2, v)
+            })
+            .collect();
+        let mut sum_r2v: Vec<(u64, u64)> = g.sum_r2_by_tag.iter().map(|(k, v)| (*k, *v)).collect();
+        sum_r2v.sort_by(|a, b| b.1.cmp(&a.1));
+        let sum_r2: Vec<String> = sum_r2v
+            .iter()
+            .take(10)
+            .map(|(tag, sum)| {
+                let label = if *tag == u64::MAX {
+                    "entry".to_string()
+                } else {
+                    format!("inst{}", tag)
+                };
+                format!("{}:sum_r2=0x{:X}({})", label, sum, sum)
+            })
+            .collect();
+        let mut tag_abs0v: Vec<((u64, u64), u64)> =
+            g.by_tag_abs0.iter().map(|(k, v)| (*k, *v)).collect();
+        tag_abs0v.sort_by(|a, b| b.1.cmp(&a.1));
+        let tag_abs0: Vec<String> = tag_abs0v
+            .iter()
+            .take(10)
+            .map(|((tag, val), v)| {
+                let label = if *tag == u64::MAX {
+                    "entry".to_string()
+                } else {
+                    format!("inst{}", tag)
+                };
+                format!("{}:abs0=0x{:016X}:{}", label, val, v)
+            })
+            .collect();
+        let mem_str: Vec<String> = mem_vals
+            .iter()
+            .map(|(reg, off, val)| {
+                format!(
+                    "[r{}{}{:#x}]=0x{:08X}",
+                    reg,
+                    if *off < 0 { "-" } else { "+" },
+                    off.unsigned_abs(),
+                    val
+                )
+            })
+            .collect();
+        let abs_mem_str: Vec<String> = abs_vals
+            .iter()
+            .map(|(addr, size, val)| format!("[0x{:08X}:{}]=0x{:016X}", addr, size, val))
+            .collect();
+        let l = g.last;
+        log::warn!(
+            "[A32_PC_TRACE] total={} tags=[{}] top_tag_r0_r1=[{}] top_tag_r2=[{}] sum_r2=[{}] top_tag_abs0=[{}] top_r0=[{}] top_r0_lr=[{}] top_args_lr=[{}] top_r6=[{}] last_tag={} last: r0=0x{:X} r1=0x{:X} r2=0x{:X} r3=0x{:X} r4=0x{:X} r5=0x{:X} r6=0x{:X} r7=0x{:X} r8=0x{:X} r9=0x{:X} r10=0x{:X} r11=0x{:X} lr=0x{:X} s0=0x{:08X} s4=0x{:08X} s5=0x{:08X} s10=0x{:08X} s12=0x{:08X} s13=0x{:08X} s15=0x{:08X} mem=[{}] abs_mem=[{}]",
+            g.total, tags.join(" "), tag_args.join(" "), tag_r2.join(" "), sum_r2.join(" "), tag_abs0.join(" "), top_r0.join(" "), top_r0_lr.join(" "), top_args.join(" "), top_r6.join(" "),
+            if tag == u64::MAX { "entry".to_string() } else { format!("inst{}", tag) },
+            l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7], l[8], l[9], l[10], l[11], l[14],
+            ext_regs[0], ext_regs[4], ext_regs[5], ext_regs[10], ext_regs[12], ext_regs[13], ext_regs[15],
+            mem_str.join(" "), abs_mem_str.join(" ")
+        );
+    }
+}
+
+/// Called from env-gated A32 fastmem-write instrumentation when a direct store
+/// hits RUZU_TRACE_FASTMEM_W_RANGE. This catches writes that bypass the normal
+/// memory_write_* callbacks.
+#[cfg(target_arch = "x86_64")]
+pub(crate) extern "C" fn a32_fastmem_write_trace_hook(
+    jit_state_ptr: u64,
+    block_pc: u64,
+    vaddr: u64,
+    bitsize: u64,
+    value: u64,
+) {
+    let regs = unsafe { &*(jit_state_ptr as *const [u32; 16]) };
+    static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let hit = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if hit < 64 || hit.is_power_of_two() {
+        log::warn!(
+            "[A32_FASTMEM_W_TRACE] hit={} block_pc=0x{:08X} pc=0x{:08X} lr=0x{:08X} vaddr=0x{:08X} bits={} value=0x{:016X} r0=0x{:08X} r1=0x{:08X} r2=0x{:08X} r3=0x{:08X} r4=0x{:08X} r5=0x{:08X} r6=0x{:08X} r7=0x{:08X}",
+            hit,
+            block_pc as u32,
+            regs[15],
+            regs[14],
+            vaddr as u32,
+            bitsize,
+            value,
+            regs[0],
+            regs[1],
+            regs[2],
+            regs[3],
+            regs[4],
+            regs[5],
+            regs[6],
+            regs[7],
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn watch_write_target() -> Option<(u64, u64)> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let raw = crate::debug_env_var!("RUZU_WATCH_WRITE").ok()?;
+        let (addr_s, len) = match raw.split_once(':') {
+            Some((a, l)) => (a, l.parse::<u64>().ok().unwrap_or(8)),
+            None => (raw.as_str(), 8u64),
+        };
+        let s = addr_s.trim_start_matches("0x");
+        let addr = u64::from_str_radix(s, 16).ok()?;
+        Some((addr, len))
+    })
+}
+
+#[inline]
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn block_trace_range() -> Option<(u32, u32)> {
+    use std::sync::OnceLock;
+    static RANGE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let raw = crate::debug_env_var!("RUZU_BLOCK_TRACE_PC").ok()?;
+        let (a, b) = raw.split_once('-')?;
+        let parse = |s: &str| -> Option<u32> {
+            let s = s.trim();
+            let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"));
+            match stripped {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => s.parse::<u32>().ok(),
+            }
+        };
+        let lo = parse(a)?;
+        let hi = parse(b)?;
+        if hi <= lo {
+            return None;
+        }
+        Some((lo, hi))
+    })
+}
+
+pub static PC_TRACE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    struct TestFastmemMapping {
+        ptr: *mut libc::c_void,
+        len: usize,
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    impl TestFastmemMapping {
+        fn new(len: usize) -> Self {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED);
+            Self { ptr, len }
+        }
+
+        fn map_u32(&self, offset: usize, value: u32) {
+            assert_eq!(
+                unsafe {
+                    libc::mprotect(
+                        self.ptr.cast::<u8>().add(offset).cast(),
+                        0x1000,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    )
+                },
+                0
+            );
+            unsafe {
+                self.ptr.cast::<u8>().add(offset).cast::<u32>().write(value);
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    impl Drop for TestFastmemMapping {
+        fn drop(&mut self) {
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+
+    /// Mock callbacks for testing.
+    struct MockCallbacks {
+        memory: Arc<Mutex<Vec<u8>>>,
+        base_addr: u64,
+        ticks_remaining: u64,
+        ticks_added: u64,
+        cntpct: u64,
+        last_svc: Option<u32>,
+        svc_sink: Option<Arc<AtomicU32>>,
+        isb_sink: Option<Arc<AtomicU32>>,
+        data_cache_sink: Option<Arc<Mutex<Vec<(u64, u64)>>>>,
+        instruction_cache_sink: Option<Arc<Mutex<Vec<(u64, u64)>>>>,
+        memory_read_address_sink: Option<Arc<AtomicU64>>,
+        memory_read_64_count: Option<Arc<AtomicU64>>,
+        halt_reason_ptr: Option<usize>,
+        exclusive_failures: u32,
+    }
+
+    impl MockCallbacks {
+        fn new(base_addr: u64, code: &[u32]) -> Self {
+            let mut memory = vec![0u8; 0x10000];
+            for (i, &word) in code.iter().enumerate() {
+                let offset = i * 4;
+                let bytes = word.to_le_bytes();
+                memory[offset..offset + 4].copy_from_slice(&bytes);
+            }
+            Self {
+                memory: Arc::new(Mutex::new(memory)),
+                base_addr,
+                ticks_remaining: 1000,
+                ticks_added: 0,
+                cntpct: 0,
+                last_svc: None,
+                svc_sink: None,
+                isb_sink: None,
+                data_cache_sink: None,
+                instruction_cache_sink: None,
+                memory_read_address_sink: None,
+                memory_read_64_count: None,
+                halt_reason_ptr: None,
+                exclusive_failures: 0,
+            }
+        }
+
+        fn from_memory(base_addr: u64, memory: Vec<u8>) -> Self {
+            Self {
+                memory: Arc::new(Mutex::new(memory)),
+                base_addr,
+                ticks_remaining: 1000,
+                ticks_added: 0,
+                cntpct: 0,
+                last_svc: None,
+                svc_sink: None,
+                isb_sink: None,
+                data_cache_sink: None,
+                instruction_cache_sink: None,
+                memory_read_address_sink: None,
+                memory_read_64_count: None,
+                halt_reason_ptr: None,
+                exclusive_failures: 0,
+            }
+        }
+
+        fn from_shared_memory(base_addr: u64, memory: Arc<Mutex<Vec<u8>>>) -> Self {
+            Self {
+                memory,
+                base_addr,
+                ticks_remaining: 1000,
+                ticks_added: 0,
+                cntpct: 0,
+                last_svc: None,
+                svc_sink: None,
+                isb_sink: None,
+                data_cache_sink: None,
+                instruction_cache_sink: None,
+                memory_read_address_sink: None,
+                memory_read_64_count: None,
+                halt_reason_ptr: None,
+                exclusive_failures: 0,
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        fn with_cntpct(base_addr: u64, code: &[u32], cntpct: u64) -> Self {
+            let mut callbacks = Self::new(base_addr, code);
+            callbacks.cntpct = cntpct;
+            callbacks
+        }
+
+        fn with_svc_sink(base_addr: u64, code: &[u32], svc_sink: Arc<AtomicU32>) -> Self {
+            let mut memory = vec![0u8; 0x10000];
+            for (i, &word) in code.iter().enumerate() {
+                let offset = i * 4;
+                let bytes = word.to_le_bytes();
+                memory[offset..offset + 4].copy_from_slice(&bytes);
+            }
+            Self {
+                memory: Arc::new(Mutex::new(memory)),
+                base_addr,
+                ticks_remaining: 1000,
+                ticks_added: 0,
+                cntpct: 0,
+                last_svc: None,
+                svc_sink: Some(svc_sink),
+                isb_sink: None,
+                data_cache_sink: None,
+                instruction_cache_sink: None,
+                memory_read_address_sink: None,
+                memory_read_64_count: None,
+                halt_reason_ptr: None,
+                exclusive_failures: 0,
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        fn with_memory_read_address_sink(mut self, sink: Arc<AtomicU64>) -> Self {
+            self.memory_read_address_sink = Some(sink);
+            self
+        }
+
+        fn with_memory_read_64_count(base_addr: u64, code: &[u32], count: Arc<AtomicU64>) -> Self {
+            let mut callbacks = Self::new(base_addr, code);
+            callbacks.memory_read_64_count = Some(count);
+            callbacks
+        }
+
+        fn with_isb_sink(base_addr: u64, code: &[u32], isb_sink: Arc<AtomicU32>) -> Self {
+            let mut callbacks = Self::new(base_addr, code);
+            callbacks.isb_sink = Some(isb_sink);
+            callbacks
+        }
+
+        fn with_cache_operation_sinks(
+            base_addr: u64,
+            code: &[u32],
+            data_cache_sink: Arc<Mutex<Vec<(u64, u64)>>>,
+            instruction_cache_sink: Arc<Mutex<Vec<(u64, u64)>>>,
+        ) -> Self {
+            let mut callbacks = Self::new(base_addr, code);
+            callbacks.data_cache_sink = Some(data_cache_sink);
+            callbacks.instruction_cache_sink = Some(instruction_cache_sink);
+            callbacks
+        }
+    }
+
+    impl MockCallbacks {
+        fn memory_read_code(&self, vaddr: u64) -> Option<u32> {
+            let offset = vaddr.wrapping_sub(self.base_addr) as usize;
+            let memory = self.memory.lock().expect("mock memory poisoned");
+            if offset + 4 <= memory.len() {
+                Some(u32::from_le_bytes([
+                    memory[offset],
+                    memory[offset + 1],
+                    memory[offset + 2],
+                    memory[offset + 3],
+                ]))
+            } else {
+                None
+            }
+        }
+
+        fn memory_read_8(&self, vaddr: u64) -> u8 {
+            let offset = vaddr.wrapping_sub(self.base_addr) as usize;
+            let memory = self.memory.lock().expect("mock memory poisoned");
+            memory.get(offset).copied().unwrap_or(0)
+        }
+        fn memory_read_16(&self, vaddr: u64) -> u16 {
+            let offset = vaddr.wrapping_sub(self.base_addr) as usize;
+            let memory = self.memory.lock().expect("mock memory poisoned");
+            if offset + 2 <= memory.len() {
+                u16::from_le_bytes([memory[offset], memory[offset + 1]])
+            } else {
+                0
+            }
+        }
+        fn memory_read_32(&self, vaddr: u64) -> u32 {
+            let offset = vaddr.wrapping_sub(self.base_addr) as usize;
+            let memory = self.memory.lock().expect("mock memory poisoned");
+            if offset + 4 <= memory.len() {
+                u32::from_le_bytes(memory[offset..offset + 4].try_into().unwrap())
+            } else {
+                0
+            }
+        }
+        fn memory_read_64(&self, vaddr: u64) -> u64 {
+            if let Some(sink) = &self.memory_read_address_sink {
+                sink.store(vaddr, Ordering::Relaxed);
+            }
+            if let Some(count) = &self.memory_read_64_count {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            let offset = vaddr.wrapping_sub(self.base_addr) as usize;
+            let memory = self.memory.lock().expect("mock memory poisoned");
+            if offset + 8 <= memory.len() {
+                u64::from_le_bytes(memory[offset..offset + 8].try_into().unwrap())
+            } else {
+                0
+            }
+        }
+        fn memory_read_128(&self, vaddr: u64) -> (u64, u64) {
+            (self.memory_read_64(vaddr), self.memory_read_64(vaddr + 8))
+        }
+
+        fn memory_write_8(&mut self, vaddr: u64, value: u8) {
+            let offset = vaddr.wrapping_sub(self.base_addr) as usize;
+            let mut memory = self.memory.lock().expect("mock memory poisoned");
+            if offset < memory.len() {
+                memory[offset] = value;
+            }
+        }
+        fn memory_write_16(&mut self, vaddr: u64, value: u16) {
+            let offset = vaddr.wrapping_sub(self.base_addr) as usize;
+            let mut memory = self.memory.lock().expect("mock memory poisoned");
+            if offset + 2 <= memory.len() {
+                memory[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        fn memory_write_32(&mut self, vaddr: u64, value: u32) {
+            let offset = vaddr.wrapping_sub(self.base_addr) as usize;
+            let mut memory = self.memory.lock().expect("mock memory poisoned");
+            if offset + 4 <= memory.len() {
+                memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        fn memory_write_64(&mut self, vaddr: u64, value: u64) {
+            let offset = vaddr.wrapping_sub(self.base_addr) as usize;
+            let mut memory = self.memory.lock().expect("mock memory poisoned");
+            if offset + 8 <= memory.len() {
+                memory[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        fn memory_write_128(&mut self, vaddr: u64, lo: u64, hi: u64) {
+            self.memory_write_64(vaddr, lo);
+            self.memory_write_64(vaddr + 8, hi);
+        }
+
+        fn exclusive_write_8(&mut self, vaddr: u64, value: u8, _expected: u8) -> bool {
+            if self.exclusive_failures != 0 {
+                self.exclusive_failures -= 1;
+                return false;
+            }
+            self.memory_write_8(vaddr, value);
+            true
+        }
+        fn exclusive_write_16(&mut self, vaddr: u64, value: u16, _expected: u16) -> bool {
+            if self.exclusive_failures != 0 {
+                self.exclusive_failures -= 1;
+                return false;
+            }
+            self.memory_write_16(vaddr, value);
+            true
+        }
+        fn exclusive_write_32(&mut self, vaddr: u64, value: u32, _expected: u32) -> bool {
+            if self.exclusive_failures != 0 {
+                self.exclusive_failures -= 1;
+                return false;
+            }
+            self.memory_write_32(vaddr, value);
+            true
+        }
+        fn exclusive_write_64(&mut self, vaddr: u64, value: u64, _expected: u64) -> bool {
+            if self.exclusive_failures != 0 {
+                self.exclusive_failures -= 1;
+                return false;
+            }
+            self.memory_write_64(vaddr, value);
+            true
+        }
+        fn exclusive_write_128(
+            &mut self,
+            vaddr: u64,
+            lo: u64,
+            hi: u64,
+            _expected_lo: u64,
+            _expected_hi: u64,
+        ) -> bool {
+            self.memory_write_128(vaddr, lo, hi);
+            true
+        }
+        fn call_supervisor(&mut self, svc_num: u32) {
+            self.last_svc = Some(svc_num);
+            if let Some(ref sink) = self.svc_sink {
+                sink.store(svc_num, Ordering::Relaxed);
+            }
+            if let Some(ptr) = self.halt_reason_ptr {
+                unsafe {
+                    (&*(ptr as *const AtomicU32))
+                        .fetch_or(HaltReason::SVC.bits(), Ordering::SeqCst);
+                }
+            }
+        }
+        fn exception_raised(&mut self, _pc: u64, _exception: u64) {}
+
+        fn instruction_synchronization_barrier_raised(&mut self) {
+            if let Some(ref sink) = self.isb_sink {
+                sink.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn data_cache_operation(&mut self, op: u64, vaddr: u64) {
+            if let Some(ref sink) = self.data_cache_sink {
+                sink.lock()
+                    .expect("data-cache sink poisoned")
+                    .push((op, vaddr));
+            }
+        }
+
+        fn instruction_cache_operation(&mut self, op: u64, vaddr: u64) {
+            if let Some(ref sink) = self.instruction_cache_sink {
+                sink.lock()
+                    .expect("instruction-cache sink poisoned")
+                    .push((op, vaddr));
+            }
+        }
+
+        fn get_cntpct(&self) -> u64 {
+            self.cntpct
+        }
+
+        fn add_ticks(&mut self, ticks: u64) {
+            self.ticks_added += ticks;
+        }
+        fn get_ticks_remaining(&self) -> u64 {
+            self.ticks_remaining
+        }
+
+        fn set_halt_reason_ptr(&mut self, ptr: *const u32) {
+            self.halt_reason_ptr = Some(ptr as usize);
+        }
+    }
+
+    impl A64UserCallbacks for MockCallbacks {
+        fn memory_read_code(&self, vaddr: u64) -> Option<u32> {
+            MockCallbacks::memory_read_code(self, vaddr)
+        }
+
+        fn memory_read_8(&self, vaddr: u64) -> u8 {
+            MockCallbacks::memory_read_8(self, vaddr)
+        }
+
+        fn memory_read_16(&self, vaddr: u64) -> u16 {
+            MockCallbacks::memory_read_16(self, vaddr)
+        }
+
+        fn memory_read_32(&self, vaddr: u64) -> u32 {
+            MockCallbacks::memory_read_32(self, vaddr)
+        }
+
+        fn memory_read_64(&self, vaddr: u64) -> u64 {
+            MockCallbacks::memory_read_64(self, vaddr)
+        }
+
+        fn memory_read_128(&self, vaddr: u64) -> [u64; 2] {
+            let (lo, hi) = MockCallbacks::memory_read_128(self, vaddr);
+            [lo, hi]
+        }
+
+        fn memory_write_8(&mut self, vaddr: u64, value: u8) {
+            MockCallbacks::memory_write_8(self, vaddr, value);
+        }
+
+        fn memory_write_16(&mut self, vaddr: u64, value: u16) {
+            MockCallbacks::memory_write_16(self, vaddr, value);
+        }
+
+        fn memory_write_32(&mut self, vaddr: u64, value: u32) {
+            MockCallbacks::memory_write_32(self, vaddr, value);
+        }
+
+        fn memory_write_64(&mut self, vaddr: u64, value: u64) {
+            MockCallbacks::memory_write_64(self, vaddr, value);
+        }
+
+        fn memory_write_128(&mut self, vaddr: u64, value: [u64; 2]) {
+            MockCallbacks::memory_write_128(self, vaddr, value[0], value[1]);
+        }
+
+        fn memory_write_exclusive_8(&mut self, vaddr: u64, value: u8, expected: u8) -> bool {
+            MockCallbacks::exclusive_write_8(self, vaddr, value, expected)
+        }
+
+        fn memory_write_exclusive_16(&mut self, vaddr: u64, value: u16, expected: u16) -> bool {
+            MockCallbacks::exclusive_write_16(self, vaddr, value, expected)
+        }
+
+        fn memory_write_exclusive_32(&mut self, vaddr: u64, value: u32, expected: u32) -> bool {
+            MockCallbacks::exclusive_write_32(self, vaddr, value, expected)
+        }
+
+        fn memory_write_exclusive_64(&mut self, vaddr: u64, value: u64, expected: u64) -> bool {
+            MockCallbacks::exclusive_write_64(self, vaddr, value, expected)
+        }
+
+        fn memory_write_exclusive_128(
+            &mut self,
+            vaddr: u64,
+            value: [u64; 2],
+            expected: [u64; 2],
+        ) -> bool {
+            MockCallbacks::exclusive_write_128(
+                self,
+                vaddr,
+                value[0],
+                value[1],
+                expected[0],
+                expected[1],
+            )
+        }
+
+        fn call_svc(&mut self, swi: u32) {
+            MockCallbacks::call_supervisor(self, swi);
+        }
+
+        fn exception_raised(&mut self, pc: u64, exception: A64Exception) {
+            MockCallbacks::exception_raised(self, pc, exception as u64);
+        }
+
+        fn data_cache_operation_raised(&mut self, op: A64DataCacheOperation, value: u64) {
+            MockCallbacks::data_cache_operation(self, op as u64, value);
+        }
+
+        fn instruction_cache_operation_raised(
+            &mut self,
+            op: A64InstructionCacheOperation,
+            value: u64,
+        ) {
+            MockCallbacks::instruction_cache_operation(self, op as u64, value);
+        }
+
+        fn instruction_synchronization_barrier_raised(&mut self) {
+            MockCallbacks::instruction_synchronization_barrier_raised(self);
+        }
+
+        fn add_ticks(&mut self, ticks: u64) {
+            MockCallbacks::add_ticks(self, ticks);
+        }
+
+        fn get_ticks_remaining(&self) -> u64 {
+            MockCallbacks::get_ticks_remaining(self)
+        }
+
+        fn get_cntpct(&self) -> u64 {
+            MockCallbacks::get_cntpct(self)
+        }
+
+        fn set_halt_reason_ptr(&mut self, ptr: *const u32) {
+            MockCallbacks::set_halt_reason_ptr(self, ptr);
+        }
+    }
+
+    impl A32UserCallbacks for MockCallbacks {
+        fn memory_read_code(&self, vaddr: u32) -> Option<u32> {
+            MockCallbacks::memory_read_code(self, vaddr as u64)
+        }
+
+        fn memory_read_8(&self, vaddr: u32) -> u8 {
+            MockCallbacks::memory_read_8(self, vaddr as u64)
+        }
+
+        fn memory_read_16(&self, vaddr: u32) -> u16 {
+            MockCallbacks::memory_read_16(self, vaddr as u64)
+        }
+
+        fn memory_read_32(&self, vaddr: u32) -> u32 {
+            MockCallbacks::memory_read_32(self, vaddr as u64)
+        }
+
+        fn memory_read_64(&self, vaddr: u32) -> u64 {
+            MockCallbacks::memory_read_64(self, vaddr as u64)
+        }
+
+        fn memory_write_8(&mut self, vaddr: u32, value: u8) {
+            MockCallbacks::memory_write_8(self, vaddr as u64, value);
+        }
+
+        fn memory_write_16(&mut self, vaddr: u32, value: u16) {
+            MockCallbacks::memory_write_16(self, vaddr as u64, value);
+        }
+
+        fn memory_write_32(&mut self, vaddr: u32, value: u32) {
+            MockCallbacks::memory_write_32(self, vaddr as u64, value);
+        }
+
+        fn memory_write_64(&mut self, vaddr: u32, value: u64) {
+            MockCallbacks::memory_write_64(self, vaddr as u64, value);
+        }
+
+        fn memory_write_exclusive_8(&mut self, vaddr: u32, value: u8, expected: u8) -> bool {
+            MockCallbacks::exclusive_write_8(self, vaddr as u64, value, expected)
+        }
+
+        fn memory_write_exclusive_16(&mut self, vaddr: u32, value: u16, expected: u16) -> bool {
+            MockCallbacks::exclusive_write_16(self, vaddr as u64, value, expected)
+        }
+
+        fn memory_write_exclusive_32(&mut self, vaddr: u32, value: u32, expected: u32) -> bool {
+            MockCallbacks::exclusive_write_32(self, vaddr as u64, value, expected)
+        }
+
+        fn memory_write_exclusive_64(&mut self, vaddr: u32, value: u64, expected: u64) -> bool {
+            MockCallbacks::exclusive_write_64(self, vaddr as u64, value, expected)
+        }
+
+        fn call_svc(&mut self, swi: u32) {
+            MockCallbacks::call_supervisor(self, swi);
+        }
+
+        fn exception_raised(
+            &mut self,
+            pc: u32,
+            exception: crate::interface::a32::config::Exception,
+        ) {
+            MockCallbacks::exception_raised(self, pc as u64, exception.as_u32() as u64);
+        }
+
+        fn instruction_synchronization_barrier_raised(&mut self) {
+            MockCallbacks::instruction_synchronization_barrier_raised(self);
+        }
+
+        fn add_ticks(&mut self, ticks: u64) {
+            MockCallbacks::add_ticks(self, ticks);
+        }
+
+        fn get_ticks_remaining(&self) -> u64 {
+            MockCallbacks::get_ticks_remaining(self)
+        }
+
+        fn set_halt_reason_ptr(&mut self, ptr: *const u32) {
+            MockCallbacks::set_halt_reason_ptr(self, ptr);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn a32_fastmem_fault_recompiles_only_faulting_access() {
+        let code: [u32; 3] = [
+            0xE590_1000, // ldr r1, [r0]
+            0xE593_2000, // ldr r2, [r3]
+            0xEF00_0000, // svc #0
+        ];
+        let mut memory = vec![0u8; 0x10_000];
+        for (index, instruction) in code.iter().enumerate() {
+            memory[index * 4..index * 4 + 4].copy_from_slice(&instruction.to_le_bytes());
+        }
+        // The callback deliberately disagrees with fastmem for the first
+        // address, so the second run proves that only the faulting LDR was
+        // disabled.
+        memory[0x1000..0x1004].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        memory[0x3000..0x3004].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+
+        let mapping = TestFastmemMapping::new(0x10_000);
+        mapping.map_u32(0x2000, 0xCAFE_BABE);
+
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::from_memory(0x1000, memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = Some(mapping.ptr.cast());
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(0, 0x2000);
+        jit.set_register(3, 0x4000);
+        jit.set_register(15, 0x1000);
+        let location = LocationDescriptor::new(jit.inner.inner.jit_state.get_unique_hash());
+
+        let first_halt = jit.run();
+        assert!(first_halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(1), 0xCAFE_BABE);
+        assert_eq!(jit.get_register(2), 0x1234_5678);
+        {
+            let emitter = jit.inner.inner.emitter.as_ref().unwrap();
+            assert_eq!(emitter.do_not_fastmem.len(), 1);
+            assert!(!emitter.cache.contains(&location));
+        }
+
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_register(15, 0x1000);
+        let second_halt = jit.run();
+        assert!(second_halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(1), 0xCAFE_BABE);
+        assert_eq!(jit.get_register(2), 0x1234_5678);
+        {
+            let emitter = jit.inner.inner.emitter.as_ref().unwrap();
+            assert_eq!(emitter.do_not_fastmem.len(), 1);
+            assert!(emitter.cache.contains(&location));
+        }
+
+        drop(jit);
+        drop(mapping);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn a32_fastmem_takes_precedence_over_page_table() {
+        let code: [u32; 2] = [
+            0xE590_1000, // ldr r1, [r0]
+            0xEF00_0000, // svc #0
+        ];
+        let mut callback_memory = vec![0u8; 0x10_000];
+        for (index, instruction) in code.iter().enumerate() {
+            callback_memory[index * 4..index * 4 + 4].copy_from_slice(&instruction.to_le_bytes());
+        }
+        callback_memory[0x2000..0x2004].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+        let mapping = TestFastmemMapping::new(0x10_000);
+        mapping.map_u32(0x2000, 0xCAFE_BABE);
+        let page_table = vec![0usize; 1 << (16 - 12)];
+
+        let mut config =
+            A32UserConfig::new(Box::new(MockCallbacks::from_memory(0, callback_memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = Some(mapping.ptr.cast());
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table =
+            Some((page_table.as_ptr()) as *mut [*mut u8; A32UserConfig::NUM_PAGE_TABLE_ENTRIES]);
+        config.absolute_offset_page_table = true;
+        let mut jit = A32Jit::new(config).expect("A32 JIT");
+        jit.set_register(0, 0x2000);
+        jit.set_register(15, 0);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(1), 0xCAFE_BABE);
+
+        drop(jit);
+        drop(page_table);
+        drop(mapping);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn a32_page_table_honors_sixteen_byte_entry_stride() {
+        #[repr(C)]
+        struct PageTableEntry {
+            pointer: usize,
+            reserved: usize,
+        }
+
+        let code: [u32; 2] = [
+            0xE590_1000, // ldr r1, [r0]
+            0xEF00_0000, // svc #0
+        ];
+        let mut callback_memory = vec![0u8; 0x10_000];
+        for (index, instruction) in code.iter().enumerate() {
+            callback_memory[index * 4..index * 4 + 4].copy_from_slice(&instruction.to_le_bytes());
+        }
+        callback_memory[0x3000..0x3004].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+        let mut page_memory = vec![0u8; 0x1000];
+        page_memory[0..4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        let mut page_table: Vec<PageTableEntry> = (0..1 << (16 - 12))
+            .map(|_| PageTableEntry {
+                pointer: 0,
+                reserved: usize::MAX,
+            })
+            .collect();
+        page_table[3].pointer = (page_memory.as_ptr() as usize).wrapping_sub(0x3000);
+
+        let mut config =
+            A32UserConfig::new(Box::new(MockCallbacks::from_memory(0, callback_memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table =
+            Some((page_table.as_ptr()) as *mut [*mut u8; A32UserConfig::NUM_PAGE_TABLE_ENTRIES]);
+        config.page_table_log2_stride = 4;
+        config.absolute_offset_page_table = true;
+        let mut jit = A32Jit::new(config).expect("A32 JIT");
+        jit.set_register(0, 0x3000);
+        jit.set_register(15, 0);
+
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(1), 0xCAFE_BABE);
+
+        drop(jit);
+        drop(page_table);
+        drop(page_memory);
+    }
+
+    /// Eden's packed 8-byte page entries (5f142c7926): the low 12 bits carry
+    /// `marked | type | block` attributes, so the lookup must mask them with
+    /// `ATTRIBUTE_MASK` before adding the guest address, and treat a marked
+    /// entry as unmapped (callback fallback).
+    #[repr(align(4096))]
+    struct AlignedPage([u8; 0x1000]);
+
+    fn a32_packed_page_entry_config(
+        entry: u64,
+    ) -> (A32UserConfig, Vec<u64>, Box<AlignedPage>) {
+        const ATTRIBUTE_MASK: u64 = ((1u64 << 44) - 1) << 12;
+        let code: [u32; 2] = [
+            0xE590_1000, // ldr r1, [r0]
+            0xEF00_0000, // svc #0
+        ];
+        let mut callback_memory = vec![0u8; 0x10_000];
+        for (index, instruction) in code.iter().enumerate() {
+            callback_memory[index * 4..index * 4 + 4].copy_from_slice(&instruction.to_le_bytes());
+        }
+        callback_memory[0x3000..0x3004].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+        let mut page_memory = Box::new(AlignedPage([0u8; 0x1000]));
+        page_memory.0[0..4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        let mut page_table = vec![0u64; 1 << (16 - 12)];
+        let packed_pointer = (page_memory.0.as_ptr() as u64).wrapping_sub(0x3000);
+        assert_eq!(packed_pointer & !ATTRIBUTE_MASK, 0, "test pointer must be attribute-free");
+        page_table[3] = packed_pointer | entry;
+
+        let mut config =
+            A32UserConfig::new(Box::new(MockCallbacks::from_memory(0, callback_memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table =
+            Some((page_table.as_ptr()) as *mut [*mut u8; A32UserConfig::NUM_PAGE_TABLE_ENTRIES]);
+        config.page_table_log2_stride = 3;
+        config.page_table_pointer_mask = ATTRIBUTE_MASK;
+        config.page_table_marked_bit = Some(0);
+        config.absolute_offset_page_table = true;
+        (config, page_table, page_memory)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a32_page_table_masks_packed_entry_attributes() {
+        // `Memory` type (0b01 << 1) with block id 0x1AB spread over `block`/`block2`.
+        let attributes = (0b01u64 << 1) | ((0x1ABu64 & 0x1FF) << 3) | ((0x1ABu64 >> 9) << 57);
+        let (config, page_table, page_memory) = a32_packed_page_entry_config(attributes);
+        let mut jit = A32Jit::new(config).expect("A32 JIT");
+        jit.set_register(0, 0x3000);
+        jit.set_register(15, 0);
+
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(1), 0xCAFE_BABE);
+
+        drop(jit);
+        drop(page_table);
+        drop(page_memory);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a32_page_table_sign_bit_preserves_host_pointer() {
+        let (mut config, page_table, page_memory) = a32_packed_page_entry_config(2);
+        config.page_table_sign_extension = Some(57);
+        let mut jit = A32Jit::new(config).expect("A32 JIT");
+        jit.set_register(0, 0x3000);
+        jit.set_register(15, 0);
+        assert!(jit.run().contains(HaltReason::SVC));
+        // The callback returns DEAD_BEEF; this must read the actual mapped page.
+        assert_eq!(jit.get_register(1), 0xCAFE_BABE);
+        drop(jit);
+        drop(page_table);
+        drop(page_memory);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a32_page_table_marked_entry_falls_back_to_callbacks() {
+        // `MarkRasterizerCached` sets the low three bits; the host pointer stays
+        // in the entry but the inline lookup must not use it.
+        let (config, page_table, page_memory) = a32_packed_page_entry_config(0b111);
+        let mut jit = A32Jit::new(config).expect("A32 JIT");
+        jit.set_register(0, 0x3000);
+        jit.set_register(15, 0);
+
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(1), 0xDEAD_BEEF);
+
+        drop(jit);
+        drop(page_table);
+        drop(page_memory);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn a32_fastmem_fault_recompiles_to_page_table() {
+        let code: [u32; 2] = [
+            0xE590_1000, // ldr r1, [r0]
+            0xEF00_0000, // svc #0
+        ];
+        let mut callback_memory = vec![0u8; 0x10_000];
+        for (index, instruction) in code.iter().enumerate() {
+            callback_memory[index * 4..index * 4 + 4].copy_from_slice(&instruction.to_le_bytes());
+        }
+        callback_memory[0x3000..0x3004].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+        let mapping = TestFastmemMapping::new(0x10_000);
+        let mut page_memory = vec![0u8; 0x1000];
+        page_memory[0..4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        let mut page_table = vec![0usize; 1 << (16 - 12)];
+        page_table[3] = (page_memory.as_ptr() as usize).wrapping_sub(0x3000);
+
+        let mut config =
+            A32UserConfig::new(Box::new(MockCallbacks::from_memory(0, callback_memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = Some(mapping.ptr.cast());
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table =
+            Some((page_table.as_ptr()) as *mut [*mut u8; A32UserConfig::NUM_PAGE_TABLE_ENTRIES]);
+        config.absolute_offset_page_table = true;
+        let mut jit = A32Jit::new(config).expect("A32 JIT");
+        jit.set_register(0, 0x3000);
+        jit.set_register(15, 0);
+
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(1), 0xDEAD_BEEF);
+
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_register(15, 0);
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(1), 0xCAFE_BABE);
+
+        drop(jit);
+        drop(page_table);
+        drop(page_memory);
+        drop(mapping);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn a64_fastmem_fault_recompiles_only_faulting_access() {
+        let code: [u32; 3] = [
+            0xB940_0001, // ldr w1, [x0]
+            0xB940_0062, // ldr w2, [x3]
+            0xD400_0001, // svc #0
+        ];
+        let mut memory = vec![0u8; 0x10_000];
+        for (index, instruction) in code.iter().enumerate() {
+            memory[index * 4..index * 4 + 4].copy_from_slice(&instruction.to_le_bytes());
+        }
+        memory[0x1000..0x1004].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        memory[0x3000..0x3004].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+
+        let mapping = TestFastmemMapping::new(0x10_000);
+        mapping.map_u32(0x2000, 0xCAFE_BABE);
+
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_memory(0x1000, memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = Some(mapping.ptr.cast());
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_register(0, 0x2000);
+        jit.set_register(3, 0x4000);
+        jit.set_pc(0x1000);
+        let location = LocationDescriptor::new(jit.inner.inner.jit_state.get_unique_hash());
+
+        let first_halt = jit.run();
+        assert!(first_halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(1), 0xCAFE_BABE);
+        assert_eq!(jit.get_register(2), 0x1234_5678);
+        {
+            let emitter = jit.inner.inner.emitter.as_ref().unwrap();
+            assert_eq!(emitter.do_not_fastmem.len(), 1);
+            assert!(!emitter.cache.contains(&location));
+        }
+
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_pc(0x1000);
+        let second_halt = jit.run();
+        assert!(second_halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(1), 0xCAFE_BABE);
+        assert_eq!(jit.get_register(2), 0x1234_5678);
+        {
+            let emitter = jit.inner.inner.emitter.as_ref().unwrap();
+            assert_eq!(emitter.do_not_fastmem.len(), 1);
+            assert!(emitter.cache.contains(&location));
+        }
+
+        drop(jit);
+        drop(mapping);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a32_public_jit_uses_arm64_interface_on_aarch64() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(0x1000, &[0xe1a0_0000])));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+
+        let mut jit = A32Jit::new(config).expect("A32 ARM64 public JIT");
+        assert!(!jit.jit_state_ptr().is_null());
+        assert!(!jit.halt_reason_ptr().is_null());
+
+        jit.set_register(0, 0x1234_5678);
+        jit.set_register(15, 0x1000);
+        assert_eq!(jit.get_register(0), 0x1234_5678);
+        assert_eq!(jit.get_pc(), 0x1000);
+
+        jit.set_cpsr(0x6000_01d3);
+        assert_eq!(jit.get_cpsr() & 0xf100_01ff, 0x6000_01d3);
+        jit.set_fpscr(0xf800_009f);
+        assert_eq!(jit.get_fpscr() & 0xf800_009f, 0xf800_009f);
+
+        jit.set_ext_reg(7, 0xaabb_ccdd);
+        assert_eq!(jit.get_ext_reg(7), 0xaabb_ccdd);
+
+        jit.halt_execution(HaltReason::USER_DEFINED2);
+        assert_ne!(jit.read_halt_reason() & HaltReason::USER_DEFINED2.bits(), 0);
+        jit.clear_halt(HaltReason::USER_DEFINED2);
+        assert_eq!(jit.read_halt_reason() & HaltReason::USER_DEFINED2.bits(), 0);
+
+        jit.clear_exclusive_state();
+        jit.invalidate_cache_range(0x1000, 4);
+        jit.clear_cache();
+    }
+
+    #[test]
+    fn a64_cas_executes_match_mismatch_and_exclusive_retry() {
+        for optimizations in [OptimizationFlag::NO_OPTIMIZATIONS, OptimizationFlag::ALL_SAFE_OPTIMIZATIONS] {
+        for size in 0..4u32 {
+            let bytes = 1usize << size;
+            let mask = u64::MAX >> (64 - bytes * 8);
+            for matches in [false, true] {
+                for failures in [0, 1] {
+                    let instruction = 0x08a07c00 | (size << 30) | (10 << 16) | (19 << 5) | 11;
+                    let mut callbacks = MockCallbacks::new(0x1000, &[instruction, 0xd4000001]);
+                    callbacks.exclusive_failures = failures;
+                    let memory = Arc::clone(&callbacks.memory);
+                    let old = 0x88776655443322f1u64 & mask;
+                    let desired = 0x123456789abcdef0u64;
+                    memory.lock().unwrap()[0x1000..0x1008].copy_from_slice(&0x88776655443322f1u64.to_le_bytes());
+                    let mut monitor = Box::new(crate::interface::exclusive_monitor::ExclusiveMonitor::new(1));
+                    let mut config = A64UserConfig::new(Box::new(callbacks));
+                    config.global_monitor = Some(&mut *monitor);
+                    config.enable_cycle_counting = false;
+                    config.code_cache_size = 16 * 1024 * 1024;
+                    config.optimizations = optimizations;
+                    let mut jit = A64Jit::new(config).expect("CAS JIT");
+                    jit.set_pc(0x1000);
+                    jit.set_register(19, 0x2000);
+                    jit.set_register(10, (if matches { old } else { old ^ 1 }) | (!mask & 0xaabbccddeeff0000));
+                    jit.set_register(11, desired);
+                    if failures != 0 {
+                        let registers: Vec<_> = (0..31).map(|r| jit.get_register(r)).collect();
+                        jit.step();
+                        assert_eq!(jit.get_pc(), 0x1000, "failed CAS must retry");
+                        assert_eq!((0..31).map(|r| jit.get_register(r)).collect::<Vec<_>>(), registers,
+                            "failed store must preserve full registers, including upper bits");
+                        assert_eq!(&memory.lock().unwrap()[0x1000..0x1008], &0x88776655443322f1u64.to_le_bytes());
+                        jit.clear_halt(HaltReason::STEP);
+                    }
+                    jit.run();
+                    assert_eq!(jit.get_register(10), old, "size={size} match={matches} failures={failures}");
+                    assert_eq!(jit.get_register(11), desired);
+                    assert_eq!(jit.get_register(19), 0x2000);
+                    let memory = memory.lock().unwrap();
+                    let result = u64::from_le_bytes(memory[0x1000..0x1008].try_into().unwrap());
+                    let expected = if matches { (0x88776655443322f1 & !mask) | (desired & mask) } else { 0x88776655443322f1 };
+                    assert_eq!(result, expected, "size={size} match={matches} failures={failures}");
+                }
+            }
+        }
+        }
+    }
+
+    #[test]
+    fn a64_lse_operations_execute_all_widths_and_retry() {
+        for size in 0..4u32 {
+            let bytes = 1usize << size;
+            let mask = u64::MAX >> (64 - bytes * 8);
+            let old = (1u64 << (bytes * 8 - 1)) | 3;
+            let source = 5u64;
+            for op in 0..9u32 {
+                let instruction = 0x38200000 | (size << 30) | (10 << 16) | (op << 12) | (19 << 5) | 11;
+                let mut callbacks = MockCallbacks::new(0x1000, &[instruction, 0xd4000001]);
+                callbacks.exclusive_failures = 1;
+                let memory = Arc::clone(&callbacks.memory);
+                memory.lock().unwrap()[0x1000..0x1008].copy_from_slice(&old.to_le_bytes());
+                let mut monitor = Box::new(crate::interface::exclusive_monitor::ExclusiveMonitor::new(1));
+                let mut config = A64UserConfig::new(Box::new(callbacks));
+                config.global_monitor = Some(&mut *monitor);
+                config.enable_cycle_counting = false;
+                config.code_cache_size = 16 * 1024 * 1024;
+                config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+                let mut jit = A64Jit::new(config).unwrap();
+                jit.set_pc(0x1000);
+                jit.set_register(19, 0x2000);
+                jit.set_register(10, source);
+                jit.set_register(11, 0xdeadbeef);
+                jit.step();
+                assert_eq!(jit.get_pc(), 0x1000);
+                assert_eq!(jit.get_register(11), 0xdeadbeef);
+                jit.clear_halt(HaltReason::STEP);
+                jit.run();
+                let expected = match op {
+                    0 => old.wrapping_add(source) & mask,
+                    1 => old & !source,
+                    2 => old ^ source,
+                    3 => old | source,
+                    4 => source, // signed old is negative
+                    5 => old,
+                    6 => old,
+                    7 => source,
+                    _ => source,
+                };
+                assert_eq!(jit.get_register(11), old, "size={size} op={op}");
+                assert_eq!(jit.get_register(10), source);
+                let result = u64::from_le_bytes(memory.lock().unwrap()[0x1000..0x1008].try_into().unwrap());
+                assert_eq!(result, expected, "size={size} op={op}");
+            }
+        }
+    }
+
+    fn test_a64_inner(
+        callbacks: MockCallbacks,
+        global_monitor: Option<*mut crate::interface::exclusive_monitor::ExclusiveMonitor>,
+        processor_id: usize,
+    ) -> Box<JitInner> {
+        Box::new(JitInner {
+            jit_state: A64JitState::new(),
+            exclusive_value: [0; 2],
+            emitter: None,
+            callbacks: Box::new(callbacks),
+            run_code_fn: None,
+            is_executing: false,
+            global_monitor,
+            processor_id,
+            invalidate_entire_cache: false,
+            invalid_cache_ranges: Vec::new(),
+            invalidation_mutex: std::sync::Mutex::new(()),
+            rsb_ptr_mask: 7,
+        })
+    }
+
+    #[test]
+    fn test_a64_exclusive_trampolines_use_global_monitor_cross_core() {
+        let mut monitor = crate::interface::exclusive_monitor::ExclusiveMonitor::new(2);
+        let monitor_ptr = &mut monitor as *mut _;
+        let mut core0 = test_a64_inner(
+            MockCallbacks::from_memory(0x1000, vec![0; 0x100]),
+            Some(monitor_ptr),
+            0,
+        );
+        let mut core1 = test_a64_inner(
+            MockCallbacks::from_memory(0x1000, vec![0; 0x100]),
+            Some(monitor_ptr),
+            1,
+        );
+        let core0_ptr = &mut *core0 as *mut JitInner as u64;
+        let core1_ptr = &mut *core1 as *mut JitInner as u64;
+
+        assert_eq!(exclusive_read_32_trampoline(core0_ptr, 0x1000), 0);
+        assert_eq!(exclusive_read_32_trampoline(core1_ptr, 0x1000), 0);
+        assert_eq!(exclusive_write_32_trampoline(core1_ptr, 0x1000, 0x1111), 0);
+        assert_eq!(
+            exclusive_write_32_trampoline(core0_ptr, 0x1000, 0x2222),
+            1,
+            "core1's successful STXR must invalidate core0's reservation"
+        );
+    }
+
+    #[test]
+    fn test_a64_exclusive_write_without_reservation_fails() {
+        let mut monitor = crate::interface::exclusive_monitor::ExclusiveMonitor::new(1);
+        let mut inner = test_a64_inner(
+            MockCallbacks::from_memory(0x1000, vec![0; 0x100]),
+            Some(&mut monitor as *mut _),
+            0,
+        );
+        let inner_ptr = &mut *inner as *mut JitInner as u64;
+
+        assert_eq!(
+            exclusive_write_32_trampoline(inner_ptr, 0x1000, 0x1234),
+            1,
+            "STXR without a prior LDXR must fail"
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_mrs_cntpct_writes_callback_value() {
+        // MRS X1, CNTPCT_EL0; SVC #0
+        let code: [u32; 2] = [0xD53B_E021, 0xD400_0001];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::with_cntpct(
+            0x1000,
+            &code,
+            0x1234_5678_9ABC_DEF0,
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.run();
+
+        assert_eq!(jit.get_register(1), 0x1234_5678_9ABC_DEF0);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_extr_register_32_and_64() {
+        // EXTR W2, W0, W1, #8; EXTR X3, X0, X1, #16; SVC #0
+        let code: [u32; 3] = [
+            crate::backend::arm64::inst::extr_w(2, 0, 1, 8),
+            crate::backend::arm64::inst::extr_x(3, 0, 1, 16),
+            0xD400_0001,
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, &code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.set_register(0, 0x1122_3344_5566_7788);
+        jit.set_register(1, 0x99AA_BBCC_DDEE_FF00);
+        jit.run();
+
+        assert_eq!(jit.get_register(2), 0x88DD_EEFF);
+        assert_eq!(jit.get_register(3), 0x7788_99AA_BBCC_DDEE);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_byte_reverse_word_half_and_dual() {
+        // REV W1, W0; REV16 W2, W0; REV X3, X0; SVC #0
+        let code: [u32; 4] = [
+            crate::backend::arm64::inst::rev_w(1, 0),
+            crate::backend::arm64::inst::rev16_w(2, 0),
+            crate::backend::arm64::inst::rev_x(3, 0),
+            0xD400_0001,
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, &code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.set_register(0, 0x1122_3344_5566_7788);
+        jit.run();
+
+        assert_eq!(jit.get_register(1), 0x8877_6655);
+        assert_eq!(jit.get_register(2), 0x6655_8877);
+        assert_eq!(jit.get_register(3), 0x8877_6655_4433_2211);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_zero_extend_long_to_quad_from_movi_d() {
+        // MOVI D28, #0; SVC #0. This frontend path materializes a U64 immediate
+        // and emits ZeroExtendLongToQuad for the scalar SIMD destination.
+        let code: [u32; 2] = [0x2F00_E41C, 0xD400_0001];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, &code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.set_vector_parts(28, 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF);
+        jit.run();
+
+        assert_eq!(jit.get_vector_parts(28), (0, 0));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_sbfm_uses_replicate_bit_32_and_64() {
+        fn sbfm_w(rd: u8, rn: u8, immr: u8, imms: u8) -> u32 {
+            0x1300_0000
+                | ((immr as u32) << 16)
+                | ((imms as u32) << 10)
+                | ((rn as u32) << 5)
+                | rd as u32
+        }
+
+        fn sbfm_x(rd: u8, rn: u8, immr: u8, imms: u8) -> u32 {
+            0x9340_0000
+                | ((immr as u32) << 16)
+                | ((imms as u32) << 10)
+                | ((rn as u32) << 5)
+                | rd as u32
+        }
+
+        // SBFM W1, W0, #4, #11; SBFM X2, X0, #4, #11; SVC #0
+        let code: [u32; 3] = [sbfm_w(1, 0, 4, 11), sbfm_x(2, 0, 4, 11), 0xD400_0001];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, &code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.set_register(0, 0x0000_0000_0000_0F80);
+        jit.run();
+
+        assert_eq!(jit.get_register(1), 0xFFFF_FFF8);
+        assert_eq!(jit.get_register(2), 0xFFFF_FFFF_FFFF_FFF8);
+    }
+
+    #[test]
+    fn test_a64_barriers_respect_isb_hook() {
+        // DSB SY; DMB SY; ISB SY; SVC #0
+        let code: [u32; 4] = [0xD503_3F9F, 0xD503_3FBF, 0xD503_3FDF, 0xD400_0001];
+        let isb_count = Arc::new(AtomicU32::new(0));
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::with_isb_sink(
+            0x1000,
+            &code,
+            Arc::clone(&isb_count),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = true;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+
+        let mut halt = jit.run();
+        if halt.is_empty() {
+            halt = jit.run();
+        }
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(isb_count.load(Ordering::Relaxed), 1);
+
+        let isb_count = Arc::new(AtomicU32::new(0));
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::with_isb_sink(
+            0x1000,
+            &code,
+            Arc::clone(&isb_count),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        let mut halt = jit.run();
+        if halt.is_empty() {
+            halt = jit.run();
+        }
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(isb_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_a64_cache_maintenance_callbacks_match_upstream() {
+        // IC IVAU, X0; DC IVAC, X1; SVC #0.
+        let code: [u32; 3] = [0xD50B_7520, 0xD508_7621, 0xD400_0001];
+        let data_cache = Arc::new(Mutex::new(Vec::new()));
+        let instruction_cache = Arc::new(Mutex::new(Vec::new()));
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::with_cache_operation_sinks(
+            0x1000,
+            &code,
+            Arc::clone(&data_cache),
+            Arc::clone(&instruction_cache),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 7;
+        config.hook_data_cache_operations = true;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.set_register(0, 0xCAFE_D00D);
+        jit.set_register(1, 0xCAFE_BABE);
+
+        let mut halt = jit.run();
+        if halt.is_empty() {
+            halt = jit.run();
+        }
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(
+            *instruction_cache
+                .lock()
+                .expect("instruction-cache sink poisoned"),
+            vec![(
+                crate::interface::a64::config::InstructionCacheOperation::InvalidateByVaToPoU
+                    as u64,
+                0xCAFE_D00D,
+            )]
+        );
+        assert_eq!(
+            *data_cache.lock().expect("data-cache sink poisoned"),
+            vec![(
+                crate::interface::a64::config::DataCacheOperation::InvalidateByVaToPoC as u64,
+                0xCAFE_BABE,
+            )]
+        );
+    }
+
+    #[test]
+    fn test_a64_cache_system_registers_use_user_config() {
+        // MRS X0, CTR_EL0; MRS X1, DCZID_EL0; SVC #0.
+        let code: [u32; 3] = [0xD53B_0020, 0xD53B_00E1, 0xD400_0001];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, &code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x1234_5678;
+        config.dczid_el0 = 0x0000_0017;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+
+        let mut halt = jit.run();
+        if halt.is_empty() {
+            halt = jit.run();
+        }
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(0), 0x1234_5678);
+        assert_eq!(jit.get_register(1), 0x17);
+    }
+
+    #[test]
+    fn test_a64_tpidr_system_registers_use_user_config_pointers() {
+        // MRS X0, TPIDR_EL0; MRS X1, TPIDRRO_EL0;
+        // MSR TPIDR_EL0, X2; MRS X3, TPIDR_EL0; SVC #0.
+        let code: [u32; 5] = [
+            0xD53B_D040,
+            0xD53B_D061,
+            0xD51B_D042,
+            0xD53B_D043,
+            0xD400_0001,
+        ];
+        let mut tpidr_el0 = Box::new(0x1111_2222_3333_4444u64);
+        let tpidrro_el0 = Box::new(0xAAAA_BBBB_CCCC_DDDDu64);
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, &code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.tpidr_el0 = Some((&mut *tpidr_el0) as *mut u64);
+        config.tpidrro_el0 = Some((&*tpidrro_el0) as *const u64);
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_register(2, 0x5555_6666_7777_8888);
+        jit.set_pc(0x1000);
+
+        let mut halt = jit.run();
+        if halt.is_empty() {
+            halt = jit.run();
+        }
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(0), 0x1111_2222_3333_4444);
+        assert_eq!(jit.get_register(1), 0xAAAA_BBBB_CCCC_DDDD);
+        assert_eq!(jit.get_register(3), 0x5555_6666_7777_8888);
+        assert_eq!(*tpidr_el0, 0x5555_6666_7777_8888);
+    }
+
+    #[test]
+    fn test_a64_unhooked_dc_zva_uses_configured_block_size() {
+        // DC ZVA, X0; SVC #0.
+        let code: [u32; 2] = [0xD50B_7420, 0xD400_0001];
+        let memory = Arc::new(Mutex::new(vec![0xAA; 0x3000]));
+        {
+            let mut bytes = memory.lock().expect("mock memory poisoned");
+            for (index, word) in code.iter().enumerate() {
+                bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0x1000,
+            Arc::clone(&memory),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 0;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.set_register(0, 0x2000);
+
+        let mut halt = jit.run();
+        if halt.is_empty() {
+            halt = jit.run();
+        }
+
+        assert!(halt.contains(HaltReason::SVC));
+        let bytes = memory.lock().expect("mock memory poisoned");
+        assert_eq!(&bytes[0x1000..0x1004], &[0, 0, 0, 0]);
+        assert_eq!(bytes[0x1004], 0xAA);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_ldaxr_stlxr_writes_status_and_memory() {
+        // mov x1, #0x2000; mov w3, #0x1234; ldaxr w0, [x1];
+        // stlxr w2, w3, [x1]; svc #0
+        let code: [u32; 5] = [
+            0xD284_0001,
+            0x5282_4683,
+            0x885F_FC20,
+            0x8802_FC23,
+            0xD400_0001,
+        ];
+        let mut memory = vec![0; 0x3000];
+        for (index, word) in code.iter().enumerate() {
+            let offset = 0x1000 + index * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        memory[0x2000..0x2004].copy_from_slice(&0u32.to_le_bytes());
+        let memory = Arc::new(Mutex::new(memory));
+
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0,
+            memory.clone(),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.run();
+
+        let memory_value =
+            u32::from_le_bytes(memory.lock().unwrap()[0x2000..0x2004].try_into().unwrap());
+        assert_eq!(jit.get_register(0), 0, "LDAXR must read the old value");
+        assert_eq!(memory_value, 0x1234, "STLXR must write the new value");
+        assert_eq!(
+            jit.get_register(2),
+            0,
+            "STLXR status must be zero on success"
+        );
+    }
+
+    /// Inline (fastmem) LSE CAS/LDADD and 128-bit LDXP/STXP with and without
+    /// `Unsafe_IgnoreGlobalMonitor`. Upstream `EmitExclusiveLock`,
+    /// `EmitExclusiveUnlock` and `EmitExclusiveTestAndClear`
+    /// (backend/x64/emit_x64_memory.h:381-418) emit nothing under that flag, so
+    /// the block must complete while another thread holds the monitor's spin
+    /// lock; without the flag the lock is taken as before.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_inline_lse_atomics_honor_ignore_global_monitor() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let code: [u32; 8] = [
+            0xD284_0001, // mov x1, #0x2000
+            0x88AA_7C2B, // cas w10, w11, [x1]
+            0xD284_0206, // mov x6, #0x2010
+            0xF82C_00CD, // ldadd x12, x13, [x6]
+            0xD284_040E, // mov x14, #0x2020
+            0xC87F_15C4, // ldxp x4, x5, [x14]
+            0xC82F_25C8, // stxp w15, x8, x9, [x14]
+            0xD400_0001, // svc #0
+        ];
+        for ignore_global_monitor in [false, true] {
+            let mut memory = vec![0; 0x3000];
+            for (index, word) in code.iter().enumerate() {
+                let offset = 0x1000 + index * 4;
+                memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let old_lo = 0x1122_3344_5566_7788u64;
+            let old_hi = 0x99AA_BBCC_DDEE_FF00u64;
+            memory[0x2000..0x2004].copy_from_slice(&0x1111u32.to_le_bytes());
+            memory[0x2010..0x2018].copy_from_slice(&100u64.to_le_bytes());
+            memory[0x2020..0x2028].copy_from_slice(&old_lo.to_le_bytes());
+            memory[0x2028..0x2030].copy_from_slice(&old_hi.to_le_bytes());
+            let fastmem_pointer = memory.as_mut_ptr();
+            let memory = Arc::new(Mutex::new(memory));
+            // Four processors so that `EmitExclusiveTestAndClear` has other
+            // reservations to invalidate when the flag is off.
+            let mut monitor = Box::new(
+                crate::interface::exclusive_monitor::ExclusiveMonitor::new(4),
+            );
+
+            let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+                0,
+                memory.clone(),
+            )));
+            config.enable_cycle_counting = false;
+            config.code_cache_size = 16 * 1024 * 1024;
+            config.optimizations = if ignore_global_monitor {
+                OptimizationFlag::ALL_SAFE_OPTIMIZATIONS
+                    | OptimizationFlag::UNSAFE_IGNORE_GLOBAL_MONITOR
+            } else {
+                OptimizationFlag::ALL_SAFE_OPTIMIZATIONS
+            };
+            config.unsafe_optimizations = ignore_global_monitor;
+            config.global_monitor = Some(&mut *monitor as *mut _);
+            config.fastmem_pointer = Some(fastmem_pointer);
+            config.define_unpredictable_behaviour = false;
+            config.hook_hint_instructions = false;
+            config.processor_id = 0;
+            config.wall_clock_cntpct = false;
+            config.cntfrq_el0 = 600_000_000;
+            config.ctr_el0 = 0x8444_c004;
+            config.dczid_el0 = 4;
+            config.hook_data_cache_operations = false;
+            config.hook_isb = false;
+            config.tpidrro_el0 = None;
+            config.tpidr_el0 = None;
+            config.page_table = None;
+            config.fastmem_address_space_bits = 16;
+            config.silently_mirror_fastmem = true;
+            config.fastmem_exclusive_access = true;
+            config.recompile_on_exclusive_fastmem_failure = true;
+            config.recompile_on_fastmem_failure = true;
+            config.page_table_address_space_bits = 16;
+            config.silently_mirror_page_table = true;
+            config.absolute_offset_page_table = true;
+            config.page_table_pointer_mask = 0;
+            config.page_table_log2_stride = 3;
+            config.detect_misaligned_access_via_page_table = 0;
+            config.only_detect_misalignment_via_page_table_on_page_boundary = false;
+            config.check_halt_on_memory_access = false;
+            let mut jit = A64Jit::new(config).expect("A64 JIT");
+            jit.set_pc(0x1000);
+            jit.set_register(10, 0x1111);
+            jit.set_register(11, 0x2222);
+            jit.set_register(12, 5);
+            jit.set_register(13, 0xdead);
+            jit.set_register(15, 0xdead);
+            let new_lo = 0x0123_4567_89AB_CDEFu64;
+            let new_hi = 0xFEDC_BA98_7654_3210u64;
+            jit.set_register(8, new_lo);
+            jit.set_register(9, new_hi);
+
+            // With the flag the emitted code never touches the monitor lock:
+            // hold it for the whole run. A watchdog releases it after 10 s so a
+            // regression fails the assertion instead of hanging the test.
+            let lock_word = &monitor.lock.locked as *const AtomicU32 as usize;
+            let finished = Arc::new(AtomicBool::new(false));
+            let watchdog = ignore_global_monitor.then(|| {
+                monitor.lock.lock();
+                let finished = finished.clone();
+                std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while !finished.load(Ordering::Acquire) {
+                        if std::time::Instant::now() > deadline {
+                            // SAFETY: the monitor outlives the joined watchdog.
+                            let word = unsafe { &*(lock_word as *const AtomicU32) };
+                            word.store(0, Ordering::Release);
+                            return true;
+                        }
+                        std::thread::yield_now();
+                    }
+                    false
+                })
+            });
+            let halt = jit.run();
+            finished.store(true, Ordering::Release);
+            if let Some(watchdog) = watchdog {
+                assert!(
+                    !watchdog.join().unwrap(),
+                    "inline exclusives took the global monitor lock despite Unsafe_IgnoreGlobalMonitor"
+                );
+                monitor.lock.unlock();
+            }
+
+            assert!(halt.contains(HaltReason::SVC));
+            // Encoding: the lock and the other processors' reservation slots
+            // are burned into the code as `mov reg, imm64` only without the flag.
+            let monitor_ptr = &mut *monitor as *mut crate::interface::exclusive_monitor::ExclusiveMonitor;
+            let code = {
+                let emitter = jit.inner.inner.emitter.as_ref().unwrap();
+                unsafe {
+                    std::slice::from_raw_parts(emitter.code.code_base_ptr(), emitter.code.code_size())
+                }
+                .to_vec()
+            };
+            let contains_imm64 = |pointer: u64| code.windows(8).any(|w| w == pointer.to_le_bytes());
+            use crate::backend::x64::exclusive_monitor_friend::{
+                get_exclusive_monitor_address_pointer, get_exclusive_monitor_lock_pointer,
+            };
+            let lock_pointer = unsafe { get_exclusive_monitor_lock_pointer(monitor_ptr) } as u64;
+            assert_eq!(contains_imm64(lock_pointer), !ignore_global_monitor, "spin lock emission");
+            for other in 1..4 {
+                let address_pointer =
+                    unsafe { get_exclusive_monitor_address_pointer(monitor_ptr, other) } as u64;
+                assert_eq!(
+                    contains_imm64(address_pointer),
+                    !ignore_global_monitor,
+                    "test-and-clear of processor {other}"
+                );
+            }
+            let memory = memory.lock().unwrap();
+            assert_eq!(jit.get_register(10), 0x1111, "ignore={ignore_global_monitor}");
+            assert_eq!(u32::from_le_bytes(memory[0x2000..0x2004].try_into().unwrap()), 0x2222);
+            assert_eq!(jit.get_register(13), 100);
+            assert_eq!(u64::from_le_bytes(memory[0x2010..0x2018].try_into().unwrap()), 105);
+            assert_eq!(jit.get_register(4), old_lo);
+            assert_eq!(jit.get_register(5), old_hi);
+            assert_eq!(jit.get_register(15), 0, "STXP status");
+            assert_eq!(u64::from_le_bytes(memory[0x2020..0x2028].try_into().unwrap()), new_lo);
+            assert_eq!(u64::from_le_bytes(memory[0x2028..0x2030].try_into().unwrap()), new_hi);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fastmem_ldaxr_stlxr_writes_status_and_memory() {
+        let code: [u32; 8] = [
+            0xD284_0001, // mov x1, #0x2000
+            0x5282_4683, // mov w3, #0x1234
+            0x885F_FC20, // ldaxr w0, [x1]
+            0x8802_FC23, // stlxr w2, w3, [x1]
+            0xD284_0206, // mov x6, #0x2010
+            0xC87F_14C4, // ldxp x4, x5, [x6]
+            0xC829_20C7, // stxp w9, x7, x8, [x6]
+            0xD400_0001, // svc #0
+        ];
+        let mut memory = vec![0; 0x3000];
+        for (index, word) in code.iter().enumerate() {
+            let offset = 0x1000 + index * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let old_lo = 0x1122_3344_5566_7788u64;
+        let old_hi = 0x99AA_BBCC_DDEE_FF00u64;
+        memory[0x2010..0x2018].copy_from_slice(&old_lo.to_le_bytes());
+        memory[0x2018..0x2020].copy_from_slice(&old_hi.to_le_bytes());
+        let fastmem_pointer = memory.as_mut_ptr();
+        let memory = Arc::new(Mutex::new(memory));
+        let mut monitor = Box::new(crate::interface::exclusive_monitor::ExclusiveMonitor::new(
+            1,
+        ));
+        let monitor_ptr = Some(&mut *monitor as *mut _);
+
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0,
+            memory.clone(),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = monitor_ptr;
+        config.fastmem_pointer = Some(fastmem_pointer);
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        config.fastmem_address_space_bits = 16;
+        config.silently_mirror_fastmem = true;
+        config.fastmem_exclusive_access = true;
+        config.recompile_on_exclusive_fastmem_failure = true;
+        config.recompile_on_fastmem_failure = true;
+        config.page_table_address_space_bits = 16;
+        config.silently_mirror_page_table = true;
+        config.absolute_offset_page_table = true;
+        config.page_table_pointer_mask = 0;
+        config.page_table_log2_stride = 3;
+        config.detect_misaligned_access_via_page_table = 0;
+        config.only_detect_misalignment_via_page_table_on_page_boundary = false;
+        config.check_halt_on_memory_access = false;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        let new_lo = 0x0123_4567_89AB_CDEFu64;
+        let new_hi = 0xFEDC_BA98_7654_3210u64;
+        jit.set_register(7, new_lo);
+        jit.set_register(8, new_hi);
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        let memory_value =
+            u32::from_le_bytes(memory.lock().unwrap()[0x2000..0x2004].try_into().unwrap());
+        assert_eq!(jit.get_register(0), 0);
+        assert_eq!(memory_value, 0x1234);
+        assert_eq!(jit.get_register(2), 0);
+        assert_eq!(jit.get_register(4), old_lo);
+        assert_eq!(jit.get_register(5), old_hi);
+        assert_eq!(jit.get_register(9), 0);
+        let memory = memory.lock().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(memory[0x2010..0x2018].try_into().unwrap()),
+            new_lo
+        );
+        assert_eq!(
+            u64::from_le_bytes(memory[0x2018..0x2020].try_into().unwrap()),
+            new_hi
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a32_non_inline_exclusive_sequence_uses_global_monitor() {
+        let code: &[u32] = &[
+            0xE191_0F9F, // LDREX R0, [R1]
+            0xE181_2F93, // STREX R2, R3, [R1]
+            0xE181_4F95, // STREX R4, R5, [R1] (reservation already consumed)
+            0xEF00_0000, // SVC #0
+        ];
+        let old_value = 0x1122_3344u32;
+        let new_value = 0x5566_7788u32;
+        let rejected_value = 0xAABB_CCDDu32;
+        let mut contents = vec![0u8; 0x2000];
+        for (index, word) in code.iter().copied().enumerate() {
+            contents[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        contents[0x100..0x104].copy_from_slice(&old_value.to_le_bytes());
+        let memory = Arc::new(Mutex::new(contents));
+        let mut monitor = Box::new(crate::interface::exclusive_monitor::ExclusiveMonitor::new(
+            1,
+        ));
+
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0x1000,
+            memory.clone(),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = Some(&mut *monitor as *mut _);
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        config.fastmem_exclusive_access = false;
+
+        let mut jit = A32Jit::new(config).expect("A32 JIT");
+        jit.set_pc(0x1000);
+        jit.set_register(1, 0x1100);
+        jit.set_register(3, new_value);
+        jit.set_register(5, rejected_value);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(0), old_value);
+        assert_eq!(jit.get_register(2), 0);
+        assert_eq!(jit.get_register(4), 1);
+        assert_eq!(
+            u32::from_le_bytes(memory.lock().unwrap()[0x100..0x104].try_into().unwrap()),
+            new_value
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a32_jit_preserves_disabled_exclusive_fastmem_policy() {
+        let mut memory = vec![0; 0x2000];
+        memory[0x1000..0x1004].copy_from_slice(&0xEF00_0000u32.to_le_bytes()); // svc #0
+        let fastmem_pointer = memory.as_mut_ptr();
+        let memory = Arc::new(Mutex::new(memory));
+        let mut monitor = Box::new(crate::interface::exclusive_monitor::ExclusiveMonitor::new(
+            1,
+        ));
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::from_shared_memory(0, memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = Some(&mut *monitor as *mut _);
+        config.fastmem_pointer = Some(fastmem_pointer);
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        config.fastmem_exclusive_access = false;
+
+        let jit = A32Jit::new(config).expect("A32 JIT");
+        let emitter = jit.inner.inner.emitter.as_ref().expect("x64 emitter");
+
+        assert!(!emitter.emit_config.memory.fastmem_exclusive_access);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn test_a64_exclusive_fastmem_fault_uses_raw_fallback_without_deadlock() {
+        let code: [u32; 8] = [
+            0xD284_0001, // mov x1, #0x2000
+            0x5282_4683, // mov w3, #0x1234
+            0x885F_FC20, // ldaxr w0, [x1]
+            0x8802_FC23, // stlxr w2, w3, [x1]
+            0xD284_0206, // mov x6, #0x2010
+            0xC87F_14C4, // ldxp x4, x5, [x6]
+            0xC829_20C7, // stxp w9, x7, x8, [x6]
+            0xD400_0001, // svc #0
+        ];
+        let mut memory = vec![0; 0x3000];
+        for (index, word) in code.iter().enumerate() {
+            let offset = 0x1000 + index * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let old_lo = 0x1122_3344_5566_7788u64;
+        let old_hi = 0x99AA_BBCC_DDEE_FF00u64;
+        memory[0x2010..0x2018].copy_from_slice(&old_lo.to_le_bytes());
+        memory[0x2018..0x2020].copy_from_slice(&old_hi.to_le_bytes());
+        let memory = Arc::new(Mutex::new(memory));
+        let fastmem = TestFastmemMapping::new(0x1_0000);
+        let mut monitor = Box::new(crate::interface::exclusive_monitor::ExclusiveMonitor::new(
+            1,
+        ));
+
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0,
+            memory.clone(),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = Some(&mut *monitor as *mut _);
+        config.fastmem_pointer = Some(fastmem.ptr.cast());
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        config.fastmem_address_space_bits = 16;
+        config.silently_mirror_fastmem = true;
+        config.fastmem_exclusive_access = true;
+        config.recompile_on_exclusive_fastmem_failure = true;
+        config.recompile_on_fastmem_failure = true;
+        config.page_table_address_space_bits = 16;
+        config.silently_mirror_page_table = true;
+        config.absolute_offset_page_table = true;
+        config.page_table_pointer_mask = 0;
+        config.page_table_log2_stride = 3;
+        config.detect_misaligned_access_via_page_table = 0;
+        config.only_detect_misalignment_via_page_table_on_page_boundary = false;
+        config.check_halt_on_memory_access = false;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        let new_lo = 0x0123_4567_89AB_CDEFu64;
+        let new_hi = 0xFEDC_BA98_7654_3210u64;
+        jit.set_register(7, new_lo);
+        jit.set_register(8, new_hi);
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(2), 0);
+        let memory_value =
+            u32::from_le_bytes(memory.lock().unwrap()[0x2000..0x2004].try_into().unwrap());
+        assert_eq!(memory_value, 0x1234);
+        assert_eq!(jit.get_register(4), old_lo);
+        assert_eq!(jit.get_register(5), old_hi);
+        assert_eq!(jit.get_register(9), 0);
+        let memory = memory.lock().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(memory[0x2010..0x2018].try_into().unwrap()),
+            new_lo
+        );
+        assert_eq!(
+            u64::from_le_bytes(memory[0x2018..0x2020].try_into().unwrap()),
+            new_hi
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_ldxp_uses_exclusive_read_128_pair_return() {
+        // LDXP X0, X1, [X2] ; SVC #0
+        //
+        // Regression guard for the A64 exclusive_read_128 trampoline ABI:
+        // emit_exclusive_read(bitsize=128) expects the callback return in the
+        // SysV RAX:RDX pair, not through a hidden ret_ptr. This test executes
+        // the real LDXP path and verifies both loaded registers.
+        let code: &[u32] = &[0xC87F_0440, 0xD400_0001];
+        let lo = 0x1122_3344_5566_7788u64;
+        let hi = 0x99AA_BBCC_DDEE_FF00u64;
+
+        let mut memory = vec![0u8; 0x2000];
+        for (i, &word) in code.iter().enumerate() {
+            let offset = i * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        memory[0x1000..0x1008].copy_from_slice(&lo.to_le_bytes());
+        memory[0x1008..0x1010].copy_from_slice(&hi.to_le_bytes());
+
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_memory(0x1000, memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_register(2, 0x2000);
+
+        let _ = jit.run();
+
+        assert_eq!(jit.get_register(0), lo);
+        assert_eq!(jit.get_register(1), hi);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_ldr_q_uses_host_128_bit_return_abi() {
+        let code: &[u32] = &[
+            0x3DC0_0020, // LDR Q0, [X1]
+            0xD400_0001, // SVC #0
+        ];
+        let lo = 0x0123_4567_89AB_CDEFu64;
+        let hi = 0xFEDC_BA98_7654_3210u64;
+        let mut memory = vec![0u8; 0x1000];
+        for (index, word) in code.iter().copied().enumerate() {
+            memory[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        memory[0x100..0x108].copy_from_slice(&lo.to_le_bytes());
+        memory[0x108..0x110].copy_from_slice(&hi.to_le_bytes());
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_memory(0x1000, memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.set_register(1, 0x1100);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_vector_parts(0), (lo, hi));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_str_q_uses_host_128_bit_argument_abi() {
+        let code: &[u32] = &[
+            0x3D80_0020, // STR Q0, [X1]
+            0xD400_0001, // SVC #0
+        ];
+        let lo = 0x0123_4567_89AB_CDEFu64;
+        let hi = 0xFEDC_BA98_7654_3210u64;
+        let memory = Arc::new(Mutex::new(vec![0u8; 0x2000]));
+        for (index, word) in code.iter().copied().enumerate() {
+            memory.lock().unwrap()[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0x1000,
+            memory.clone(),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.set_register(1, 0x1100);
+        jit.set_vector_parts(0, lo, hi);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        let memory = memory.lock().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(memory[0x100..0x108].try_into().unwrap()),
+            lo
+        );
+        assert_eq!(
+            u64::from_le_bytes(memory[0x108..0x110].try_into().unwrap()),
+            hi
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fastmem_ldr_str_q_use_128_bit_path() {
+        let code: &[u32] = &[
+            0x3DC0_0020, // LDR Q0, [X1]
+            0x3D80_0040, // STR Q0, [X2]
+            0xD400_0001, // SVC #0
+        ];
+        let lo = 0x0123_4567_89AB_CDEFu64;
+        let hi = 0xFEDC_BA98_7654_3210u64;
+        let mut contents = vec![0u8; 0x3000];
+        for (index, word) in code.iter().copied().enumerate() {
+            contents[0x1000 + index * 4..0x1000 + index * 4 + 4]
+                .copy_from_slice(&word.to_le_bytes());
+        }
+        contents[0x1100..0x1108].copy_from_slice(&lo.to_le_bytes());
+        contents[0x1108..0x1110].copy_from_slice(&hi.to_le_bytes());
+        let fastmem_pointer = contents.as_mut_ptr();
+        let memory = Arc::new(Mutex::new(contents));
+
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0,
+            memory.clone(),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = Some(fastmem_pointer);
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        config.fastmem_address_space_bits = 16;
+        config.silently_mirror_fastmem = true;
+
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.set_register(1, 0x1100);
+        jit.set_register(2, 0x1200);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_vector_parts(0), (lo, hi));
+        let memory = memory.lock().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(memory[0x1200..0x1208].try_into().unwrap()),
+            lo
+        );
+        assert_eq!(
+            u64::from_le_bytes(memory[0x1208..0x1210].try_into().unwrap()),
+            hi
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn test_a64_fastmem_fault_ldr_str_q_use_128_bit_fallbacks() {
+        let code: &[u32] = &[
+            0x3DC0_0020, // LDR Q0, [X1]
+            0x3D80_0040, // STR Q0, [X2]
+            0xD400_0001, // SVC #0
+        ];
+        let lo = 0x0123_4567_89AB_CDEFu64;
+        let hi = 0xFEDC_BA98_7654_3210u64;
+        let mut contents = vec![0u8; 0x3000];
+        for (index, word) in code.iter().copied().enumerate() {
+            contents[0x1000 + index * 4..0x1000 + index * 4 + 4]
+                .copy_from_slice(&word.to_le_bytes());
+        }
+        contents[0x1100..0x1108].copy_from_slice(&lo.to_le_bytes());
+        contents[0x1108..0x1110].copy_from_slice(&hi.to_le_bytes());
+        let memory = Arc::new(Mutex::new(contents));
+        let fastmem = TestFastmemMapping::new(0x1_0000);
+
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0,
+            memory.clone(),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = Some(fastmem.ptr.cast());
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        config.fastmem_address_space_bits = 16;
+        config.silently_mirror_fastmem = true;
+        config.recompile_on_fastmem_failure = true;
+        config.check_halt_on_memory_access = false;
+
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.set_register(1, 0x1100);
+        jit.set_register(2, 0x1200);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_vector_parts(0), (lo, hi));
+        let memory = memory.lock().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(memory[0x1200..0x1208].try_into().unwrap()),
+            lo
+        );
+        assert_eq!(
+            u64::from_le_bytes(memory[0x1208..0x1210].try_into().unwrap()),
+            hi
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_stxp_uses_host_128_bit_argument_abi() {
+        let code: &[u32] = &[
+            0xC87F_14C4, // LDXP X4, X5, [X6]
+            0xC829_20C7, // STXP W9, X7, X8, [X6]
+            0xD400_0001, // SVC #0
+        ];
+        let old_lo = 0x1122_3344_5566_7788u64;
+        let old_hi = 0x99AA_BBCC_DDEE_FF00u64;
+        let new_lo = 0x0123_4567_89AB_CDEFu64;
+        let new_hi = 0xFEDC_BA98_7654_3210u64;
+        let mut contents = vec![0u8; 0x2000];
+        for (index, word) in code.iter().copied().enumerate() {
+            contents[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        contents[0x100..0x108].copy_from_slice(&old_lo.to_le_bytes());
+        contents[0x108..0x110].copy_from_slice(&old_hi.to_le_bytes());
+        let memory = Arc::new(Mutex::new(contents));
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0x1000,
+            memory.clone(),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(0x1000);
+        jit.set_register(6, 0x1100);
+        jit.set_register(7, new_lo);
+        jit.set_register(8, new_hi);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(4), old_lo);
+        assert_eq!(jit.get_register(5), old_hi);
+        assert_eq!(jit.get_register(9), 0);
+        let memory = memory.lock().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(memory[0x100..0x108].try_into().unwrap()),
+            new_lo
+        );
+        assert_eq!(
+            u64::from_le_bytes(memory[0x108..0x110].try_into().unwrap()),
+            new_hi
+        );
+    }
+
+    fn run_a64_alu(code: &[u32], setup: impl FnOnce(&mut A64Jit)) -> A64Jit {
+        run_a64_alu_with_optimizations(code, OptimizationFlag::NO_OPTIMIZATIONS, setup)
+    }
+
+    fn run_a64_alu_with_optimizations(
+        code: &[u32],
+        optimizations: OptimizationFlag,
+        setup: impl FnOnce(&mut A64Jit),
+    ) -> A64Jit {
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = optimizations;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        setup(&mut jit);
+        let _ = jit.run();
+        jit
+    }
+
+    #[test]
+    fn test_a64_crc32x_then_crc32b_matches_iso_crc32() {
+        let crc32x = run_a64_alu(&[0x9ACE_4D0E, 0xD400_0001], |jit| {
+            jit.set_register(8, u32::MAX as u64);
+            jit.set_register(14, u64::from_le_bytes(*b"set_arra"));
+        });
+        assert_eq!(crc32x.get_register(14), 0xB82F_A488);
+
+        let crc32b = run_a64_alu(&[0x1ACB_41CB, 0xD400_0001], |jit| {
+            jit.set_register(11, b'y' as u64);
+            jit.set_register(14, 0xB82F_A488);
+        });
+        assert_eq!(crc32b.get_register(11), 0xCA02_ED2E);
+
+        let code = &[
+            0x9ACE_4D0E, // crc32x w14, w8, x14
+            0x1ACB_41CB, // crc32b w11, w14, w11
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |jit| {
+            jit.set_register(8, u32::MAX as u64);
+            jit.set_register(11, b'y' as u64);
+            jit.set_register(14, u64::from_le_bytes(*b"set_arra"));
+        });
+
+        assert_eq!(jit.get_register(11), 0xCA02_ED2E);
+    }
+
+    fn run_a64_until_svc(jit: &mut A64Jit) -> HaltReason {
+        for _ in 0..8 {
+            let halt = jit.run();
+            if halt.contains(HaltReason::SVC) {
+                return halt;
+            }
+            assert!(
+                halt.is_empty(),
+                "unexpected halt={halt:?} pc=0x{:x}",
+                jit.get_pc()
+            );
+        }
+        panic!("SVC was not reached; pc=0x{:x}", jit.get_pc());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fcvtn_single_to_half_updates_underflow_status() {
+        let code = [
+            0x0E21_6800, // FCVTN V0.4H, V0.4S
+            0xD400_0001, // SVC #0
+        ];
+        let input = (0x3280_0000u64 << 32) | 0x3280_0000;
+        let jit = run_a64_alu(&code, |jit| {
+            jit.set_vector_parts(0, input, input);
+            jit.set_fpsr(0);
+        });
+
+        assert_eq!(jit.get_vector_parts(0), (0, 0));
+        assert_eq!(jit.get_fpsr() & 0x18, 0x18);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fcvtl_half_to_single_updates_nan_status() {
+        let code = [
+            0x0E21_7800, // FCVTL V0.4S, V0.4H
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(&code, |jit| {
+            jit.set_vector_parts(0, 0x0001_7c01_c000_3c00, 0);
+            jit.set_fpcr(1 << 25);
+            jit.set_fpsr(0);
+        });
+
+        assert_eq!(
+            jit.get_vector_parts(0),
+            (0xc000_0000_3f80_0000, 0x3380_0000_7fc0_0000)
+        );
+        assert_eq!(jit.get_fpsr() & 1, 1);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fdiv_default_nan_mode_canonicalizes_result() {
+        let code = [
+            0x1E20_19CB, // FDIV S11, S14, S0
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(&code, |jit| {
+            jit.set_vector_parts(14, 0, 0);
+            jit.set_vector_parts(0, 0, 0);
+            jit.set_fpcr(1 << 25);
+            jit.set_fpsr(0);
+        });
+
+        assert_eq!(jit.get_vector_parts(11).0 as u32, 0x7fc0_0000);
+        assert_eq!(jit.get_fpsr() & 1, 1);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fcvtzu_fraction_sets_inexact_status() {
+        let code = [
+            0x1E39_000A, // FCVTZU W10, S0
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(&code, |jit| {
+            jit.set_vector_parts(0, 1.5f32.to_bits() as u64, 0);
+            jit.set_fpsr(0);
+        });
+
+        assert_eq!(jit.get_register(10), 1);
+        assert_eq!(jit.get_fpsr() & (1 << 4), 1 << 4);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fcvtzu_fixed_point_optimized_register_allocation() {
+        let code = [
+            0x1E19_FC20, // FCVTZU W0, S1, #1
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu_with_optimizations(
+            &code,
+            OptimizationFlag::ALL_SAFE_OPTIMIZATIONS,
+            |jit| {
+                jit.set_vector_parts(1, 1.5f32.to_bits() as u64, 0);
+                jit.set_fpsr(0);
+            },
+        );
+
+        assert_eq!(jit.get_register(0), 3);
+        assert_eq!(jit.get_fpsr() & (1 << 4), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fcvtzu_double_to_u32_saturates_without_invalid_operation() {
+        let code = [
+            0x1E79_0008, // FCVTZU W8, D0
+            0xD400_0001, // SVC #0
+        ];
+        let initial_fpsr = 0x0800_001c;
+        let jit = run_a64_alu(&code, |jit| {
+            jit.set_vector_parts(0, 0x43cd_9a29_e4a6_d831, 0);
+            jit.set_fpsr(initial_fpsr);
+        });
+
+        assert_eq!(jit.get_register(8), u32::MAX as u64);
+        assert_eq!(jit.get_fpsr(), initial_fpsr);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_scalar_frecpx_uses_fpcr_and_updates_fpsr() {
+        let code = [
+            0x5EA1_F820, // FRECPX S0, S1
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(&code, |jit| {
+            jit.set_vector_parts(1, 0x7f80_0001, u64::MAX);
+            jit.set_fpcr(1 << 25);
+            jit.set_fpsr(1 << 1);
+        });
+
+        assert_eq!(jit.get_vector_parts(0), (0x7fc0_0000, 0));
+        assert_eq!(jit.get_fpsr(), (1 << 1) | 1);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_scalar_frecps_uses_upstream_native_result() {
+        let code = [
+            0x5E22_FC20, // FRECPS S0, S1, S2
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(&code, |jit| {
+            jit.set_vector_parts(1, 4.0f32.to_bits() as u64, u64::MAX);
+            jit.set_vector_parts(2, 0.25f32.to_bits() as u64, u64::MAX);
+            jit.set_fpsr(0);
+        });
+
+        assert_eq!(jit.get_vector_parts(0), (1.0f32.to_bits() as u64, 0));
+        assert_eq!(jit.get_fpsr(), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_scalar_frecps_exception_uses_reference_fallback() {
+        let code = [
+            0x5E22_FC20, // FRECPS S0, S1, S2
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(&code, |jit| {
+            jit.set_vector_parts(1, 0.0f32.to_bits() as u64, u64::MAX);
+            jit.set_vector_parts(2, f32::INFINITY.to_bits() as u64, u64::MAX);
+            jit.set_fpsr(0);
+        });
+
+        assert_eq!(jit.get_vector_parts(0), (2.0f32.to_bits() as u64, 0));
+        // The native FMA is attempted before its NaN redirects execution to
+        // the architectural helper, so Eden retains IOC in MXCSR.
+        assert_eq!(jit.get_fpsr(), 1);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_scalar_frsqrts_uses_fused_common_fp_path() {
+        let code = [
+            0x5EA2_FC20, // FRSQRTS S0, S1, S2
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(&code, |jit| {
+            jit.set_vector_parts(1, 4.0f32.to_bits() as u64, u64::MAX);
+            jit.set_vector_parts(2, 0.5f32.to_bits() as u64, u64::MAX);
+            jit.set_fpsr(0);
+        });
+
+        assert_eq!(jit.get_vector_parts(0), (0.5f32.to_bits() as u64, 0));
+        assert_eq!(jit.get_fpsr(), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_scalar_frsqrts_near_infinity_matches_upstream_fallback() {
+        let code = [
+            0x5EB8_FCAD, // FRSQRTS S13, S5, S24
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(&code, |jit| {
+            jit.set_vector_parts(5, 0xFC6A_0206, 0);
+            jit.set_vector_parts(24, 0xFC6A_0206, 0);
+            jit.set_fpcr(0x0040_0000);
+            jit.set_fpsr(0);
+        });
+
+        assert_eq!(jit.get_vector_parts(13), (0xFF7F_FFFF, 0));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_vector_frecps_auto_uses_upstream_native_result() {
+        let code = [
+            0x4E22_FC20, // FRECPS V0.4S, V1.4S, V2.4S
+            0xD400_0001, // SVC #0
+        ];
+        let auto = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS
+            | OptimizationFlag::UNSAFE_UNFUSE_FMA
+            | OptimizationFlag::UNSAFE_IGNORE_STANDARD_FPCR_VALUE
+            | OptimizationFlag::UNSAFE_INACCURATE_NAN;
+        let jit = run_a64_alu_with_optimizations(&code, auto, |jit| {
+            let v1_low = (4.0f32.to_bits() as u64) | ((8.0f32.to_bits() as u64) << 32);
+            let v1_high = (16.0f32.to_bits() as u64) | ((32.0f32.to_bits() as u64) << 32);
+            let v2_low = (0.25f32.to_bits() as u64) | ((0.125f32.to_bits() as u64) << 32);
+            let v2_high = (0.0625f32.to_bits() as u64) | ((0.03125f32.to_bits() as u64) << 32);
+            jit.set_vector_parts(1, v1_low, v1_high);
+            jit.set_vector_parts(2, v2_low, v2_high);
+            jit.set_fpsr(0);
+        });
+
+        let one_pair = (1.0f32.to_bits() as u64) | ((1.0f32.to_bits() as u64) << 32);
+        assert_eq!(jit.get_vector_parts(0), (one_pair, one_pair));
+        assert_eq!(jit.get_fpsr(), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_vector_frsqrts_auto_uses_upstream_native_result() {
+        let code = [
+            0x4EA2_FC20, // FRSQRTS V0.4S, V1.4S, V2.4S
+            0xD400_0001, // SVC #0
+        ];
+        let auto = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS
+            | OptimizationFlag::UNSAFE_UNFUSE_FMA
+            | OptimizationFlag::UNSAFE_IGNORE_STANDARD_FPCR_VALUE
+            | OptimizationFlag::UNSAFE_INACCURATE_NAN;
+        let jit = run_a64_alu_with_optimizations(&code, auto, |jit| {
+            let v1_low = (4.0f32.to_bits() as u64) | ((8.0f32.to_bits() as u64) << 32);
+            let v1_high = (16.0f32.to_bits() as u64) | ((32.0f32.to_bits() as u64) << 32);
+            let v2_low = (0.5f32.to_bits() as u64) | ((0.25f32.to_bits() as u64) << 32);
+            let v2_high = (0.125f32.to_bits() as u64) | ((0.0625f32.to_bits() as u64) << 32);
+            jit.set_vector_parts(1, v1_low, v1_high);
+            jit.set_vector_parts(2, v2_low, v2_high);
+            jit.set_fpsr(0);
+        });
+
+        let half_pair = (0.5f32.to_bits() as u64) | ((0.5f32.to_bits() as u64) << 32);
+        assert_eq!(jit.get_vector_parts(0), (half_pair, half_pair));
+        assert_eq!(jit.get_fpsr(), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_vector_frsqrts_exception_uses_reference_fallback() {
+        let code = [
+            0x4EA2_FC20, // FRSQRTS V0.4S, V1.4S, V2.4S
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(&code, |jit| {
+            let v1_low = (0.0f32.to_bits() as u64) | ((4.0f32.to_bits() as u64) << 32);
+            let v1_high = (8.0f32.to_bits() as u64) | ((16.0f32.to_bits() as u64) << 32);
+            let v2_low = (f32::INFINITY.to_bits() as u64) | ((0.5f32.to_bits() as u64) << 32);
+            let v2_high = (0.25f32.to_bits() as u64) | ((0.125f32.to_bits() as u64) << 32);
+            jit.set_vector_parts(1, v1_low, v1_high);
+            jit.set_vector_parts(2, v2_low, v2_high);
+            jit.set_fpsr(0);
+        });
+
+        let low = (1.5f32.to_bits() as u64) | ((0.5f32.to_bits() as u64) << 32);
+        let high = (0.5f32.to_bits() as u64) | ((0.5f32.to_bits() as u64) << 32);
+        assert_eq!(jit.get_vector_parts(0), (low, high));
+        // The speculative native FMA raises IOC for 0 * infinity before the
+        // vector is redirected to the reference fallback. Upstream retains
+        // that sticky host exception in FPSR.
+        assert_eq!(jit.get_fpsr(), 1);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_scalar_dup_extracts_each_lane_and_clears_upper_bits() {
+        let source = 0xffee_ddcc_bbaa_9988_7766_5544_3322_1100u128;
+        for size in 0..4u32 {
+            let bits = 8 << size;
+            for index in 0..128 / bits {
+                let imm5 = (1 << size) | (index << (size + 1));
+                // DUP scalar V0, V1[index]; SVC #0.
+                let code = [0x5e00_0420 | (imm5 << 16), 0xd400_0001];
+                let jit = run_a64_alu(&code, |jit| {
+                    jit.set_vector_parts(0, u64::MAX, u64::MAX);
+                    jit.set_vector_parts(1, source as u64, (source >> 64) as u64);
+                });
+                let expected = (source >> (index * bits)) & ((1u128 << bits) - 1);
+                assert_eq!(
+                    jit.get_vector_parts(0),
+                    (expected as u64, 0),
+                    "element width {bits}, lane {index}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fadd_vector_alias_default_nan() {
+        let code = [
+            0x0E24_D4A4, // FADD V4.2S, V5.2S, V4.2S
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(&code, |jit| {
+            let v4 = (4.0f32.to_bits() as u64) | ((0xffd4_e6ddu64) << 32);
+            let v5 = (1.0f32.to_bits() as u64) | ((2.0f32.to_bits() as u64) << 32);
+            jit.set_vector_parts(4, v4, 0);
+            jit.set_vector_parts(5, v5, 0);
+            jit.set_fpcr(1 << 25);
+            jit.set_fpsr(0);
+        });
+
+        assert_eq!(jit.get_vector_parts(4), (0x7fc0_0000_40a0_0000, 0));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fmax_flushes_denormal_without_setting_idc() {
+        let code = [
+            0x1E20_4863, // FMAX S3, S3, S0
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(&code, |jit| {
+            jit.set_vector_parts(3, 1, 0);
+            jit.set_vector_parts(0, 0, 0);
+            jit.set_fpcr(1 << 24);
+            jit.set_fpsr(0);
+        });
+
+        assert_eq!(jit.get_vector_parts(3).0 as u32, 0);
+        assert_eq!(jit.get_fpsr() & (1 << 7), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fcvt_single_to_double_default_nan() {
+        let code = [
+            0x1E22_C120, // FCVT D0, S9
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(&code, |jit| {
+            jit.set_vector_parts(9, 0x7ff0_62c7, 0);
+            jit.set_fpcr(1 << 25);
+            jit.set_fpsr(0);
+        });
+
+        assert_eq!(jit.get_vector_parts(0).0, 0x7ff8_0000_0000_0000);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_virtual_tail_call_preserves_x0_across_indirect_branch() {
+        let code: &[u32] = &[
+            0xAA13_03E0, // mov x0, x19
+            0xA941_53F3, // ldp x19, x20, [sp, #0x10]
+            0xA8C2_7BFD, // ldp x29, x30, [sp], #0x20
+            0xF940_0C42, // ldr x2, [x2, #0x18]
+            0xAA02_03F0, // mov x16, x2
+            0xD61F_0200, // br x16
+            0xD503_201F, // nop
+            0xD503_201F, // nop
+            0xF900_0060, // str x0, [x3]
+            0xD400_0001, // svc #0
+        ];
+        let mut memory = vec![0u8; 0x4000];
+        for (i, word) in code.iter().enumerate() {
+            memory[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        memory[0x1018..0x1020].copy_from_slice(&0x1020u64.to_le_bytes());
+
+        let shared_memory = Arc::new(Mutex::new(memory));
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0x1000,
+            Arc::clone(&shared_memory),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::BLOCK_LINKING
+            | OptimizationFlag::RETURN_STACK_BUFFER
+            | OptimizationFlag::FAST_DISPATCH;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_sp(0x3000);
+        jit.set_register(2, 0x2000);
+        jit.set_register(3, 0x4000);
+        jit.set_register(19, 0x1234_5678_9ABC_DEF0);
+
+        let halt = run_a64_until_svc(&mut jit);
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(
+            u64::from_le_bytes(
+                shared_memory.lock().unwrap()[0x3000..0x3008]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x1234_5678_9ABC_DEF0
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_variable_w_shifts_preserve_32_bit_operands_in_mixed_block() {
+        let code: &[u32] = &[
+            0x1AC1_20E2, // lsl  w2, w7, w1
+            0x1100_0421, // add  w1, w1, #1
+            0x6A05_009F, // tst  w4, w5
+            0x1AC1_28C4, // asr  w4, w6, w1
+            0x2A02_0062, // orr  w2, w3, w2
+            0x1A83_1043, // csel w3, w2, w3, ne
+            0xD400_0001, // svc  #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_register(1, 5);
+            j.set_register(3, 16);
+            j.set_register(4, 64);
+            j.set_register(5, 64);
+            j.set_register(6, 64);
+            j.set_register(7, 1);
+        });
+
+        assert_eq!(jit.get_register(1), 6);
+        assert_eq!(jit.get_register(2), 48);
+        assert_eq!(jit.get_register(3), 48);
+        assert_eq!(jit.get_register(4), 1);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_ands_consumes_result_for_nzcv_fallback() {
+        let code: &[u32] = &[
+            0x6A01_0000, // ands w0, w0, w1
+            0xD400_0001, // svc  #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_register(0, 0xF000_0000);
+            j.set_register(1, 0xF000_0000);
+        });
+
+        assert_eq!(jit.get_register(0), 0xF000_0000);
+        assert_eq!(jit.get_pstate() & 0xF000_0000, 0x8000_0000);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_movn_w_zero_extends_into_x_register() {
+        // MOVN W11, #0; SVC #0. A 32-bit GPR write clears the upper half of X11.
+        let code: &[u32] = &[0x1280_000B, 0xD400_0001];
+        let jit = run_a64_alu(code, |_| {});
+
+        assert_eq!(jit.get_register(11), 0x0000_0000_FFFF_FFFF);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_variable_w_shift_with_destination_reusing_count_register() {
+        let code: &[u32] = &[
+            0x5280_0027, // mov w7, #1
+            0x5100_0668, // sub w8, w19, #1
+            0x5100_0A66, // sub w6, w19, #2
+            0x1AC8_20E8, // lsl w8, w7, w8
+            0x5100_0508, // sub w8, w8, #1
+            0x1AC6_20E6, // lsl w6, w7, w6
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| j.set_register(19, 8));
+
+        assert_eq!(jit.get_register(8), 127);
+        assert_eq!(jit.get_register(6), 64);
+    }
+
+    const NZCV_C: u32 = 1 << 29;
+    const NZCV_Z: u32 = 1 << 30;
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_adc_uses_carry_in() {
+        // ADC X0, X1, X2 ; SVC #0
+        let code: &[u32] = &[0x9A02_0020, 0xD400_0001];
+        // C=1: X0 = 10 + 20 + 1 = 31
+        let jit = run_a64_alu(code, |j| {
+            j.set_register(1, 10);
+            j.set_register(2, 20);
+            j.set_pstate(NZCV_C);
+        });
+        assert_eq!(jit.get_register(0), 31);
+        // C=0: X0 = 10 + 20 + 0 = 30
+        let jit = run_a64_alu(code, |j| {
+            j.set_register(1, 10);
+            j.set_register(2, 20);
+            j.set_pstate(0);
+        });
+        assert_eq!(jit.get_register(0), 30);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_fcvtzs_w_fixed_scales_before_truncating() {
+        let code: &[u32] = &[
+            0x1E18_E020, // FCVTZS W0, S1, #8
+            0xD400_0001, // SVC #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(1, 1.5f32.to_bits() as u64, 0);
+        });
+        assert_eq!(jit.get_register(0), 384);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fcvtas_x_from_d_rounds_ties_away_from_zero() {
+        let convert = |value: f64| {
+            let code: &[u32] = &[
+                0x9E64_03C2, // FCVTAS X2, D30
+                0xD400_0001, // SVC #0
+            ];
+            let jit = run_a64_alu(code, |jit| {
+                jit.set_vector_parts(30, value.to_bits(), 0);
+            });
+            (jit.get_register(2), jit.get_fpsr())
+        };
+
+        let (result, fpsr) = convert(0.911);
+        assert_eq!(result, 1);
+        assert_ne!(fpsr & (1 << 4), 0, "inexact conversion must set IXC");
+        assert_eq!(convert(-0.911).0, (-1i64) as u64);
+        assert_eq!(convert(0.5).0, 1);
+        assert_eq!(convert(-0.5).0, (-1i64) as u64);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fp_to_signed_x_native_rounding_and_saturation() {
+        let convert = |instruction: u32, value: f64| {
+            let code = [instruction, 0xD400_0001];
+            let jit = run_a64_alu(&code, |jit| {
+                jit.set_vector_parts(30, value.to_bits(), 0);
+            });
+            jit.get_register(2)
+        };
+
+        assert_eq!(convert(0x9E68_03C2, 0.1), 1); // FCVTPS X2, D30
+        assert_eq!(convert(0x9E68_03C2, -0.1), 0);
+        assert_eq!(convert(0x9E78_03C2, 9.75), 9); // FCVTZS X2, D30
+        assert_eq!(convert(0x9E78_03C2, f64::NAN), 0);
+        assert_eq!(convert(0x9E78_03C2, f64::INFINITY), i64::MAX as u64);
+        assert_eq!(convert(0x9E78_03C2, f64::NEG_INFINITY), i64::MIN as u64);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_sbc_uses_carry_in() {
+        // SBC X0, X1, X2 ; SVC #0  — SubWithCarry(X1, X2, C) = X1 + ~X2 + C
+        let code: &[u32] = &[0xDA02_0020, 0xD400_0001];
+        // C=1 → plain subtract: 100 - 30 = 70
+        let jit = run_a64_alu(code, |j| {
+            j.set_register(1, 100);
+            j.set_register(2, 30);
+            j.set_pstate(NZCV_C);
+        });
+        assert_eq!(jit.get_register(0), 70);
+        // C=0 → 100 - 30 - 1 = 69
+        let jit = run_a64_alu(code, |j| {
+            j.set_register(1, 100);
+            j.set_register(2, 30);
+            j.set_pstate(0);
+        });
+        assert_eq!(jit.get_register(0), 69);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_adcs_sets_carry_and_zero() {
+        // ADCS X0, X1, X2 ; SVC #0 — should set C on unsigned overflow, Z when result 0.
+        let code: &[u32] = &[0xBA02_0020, 0xD400_0001];
+        // 0xFFFF_FFFF_FFFF_FFFF + 1 + 0 = 0 with carry out, Z=1, C=1
+        let jit = run_a64_alu(code, |j| {
+            j.set_register(1, u64::MAX);
+            j.set_register(2, 1);
+            j.set_pstate(0);
+        });
+        assert_eq!(jit.get_register(0), 0);
+        let nzcv = jit.get_pstate() & 0xF000_0000;
+        assert_ne!(nzcv & (1 << 30), 0, "Z flag must be set");
+        assert_ne!(nzcv & (1 << 29), 0, "C flag must be set on carry out");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_adcs_32bit_zero_extends() {
+        // ADCS W0, W1, W2 (sf=0) ; SVC #0 — 32-bit result must zero-extend, not
+        // sign-extend, into X0. Regression guard for upper-32-all-ones address bugs.
+        let code: &[u32] = &[0x3A02_0020, 0xD400_0001];
+        // W1 = 0xFFFF_FFFF, W2 = 1, C=0 → 0 (32-bit), upper 32 bits of X0 must be 0.
+        let jit = run_a64_alu(code, |j| {
+            j.set_register(1, 0x0000_0000_FFFF_FFFF);
+            j.set_register(2, 1);
+            j.set_pstate(0);
+        });
+        assert_eq!(jit.get_register(0), 0);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_fcsel_s_uses_scalar_xmm_operands_as_gprs() {
+        // FCSEL S0, S1, S2, EQ ; SVC #0
+        //
+        // A64GetS is typed as a scalar integer in the IR but is physically
+        // backed by an XMM register on x64. ConditionalSelect32 must select
+        // the low 32-bit scalar lane, not ask regalloc for a full 128-bit GPR.
+        let code: &[u32] = &[0x1E22_0C20, 0xD400_0001];
+        let then_bits = 1.25f32.to_bits() as u64;
+        let else_bits = (-2.5f32).to_bits() as u64;
+
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(1, 0xAAAA_AAAA_0000_0000 | then_bits, u64::MAX);
+            j.set_vector_parts(2, 0xBBBB_BBBB_0000_0000 | else_bits, u64::MAX);
+            j.set_pstate(NZCV_Z);
+        });
+        assert_eq!(jit.get_vector_parts(0), (then_bits, 0));
+
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(1, 0xAAAA_AAAA_0000_0000 | then_bits, u64::MAX);
+            j.set_vector_parts(2, 0xBBBB_BBBB_0000_0000 | else_bits, u64::MAX);
+            j.set_pstate(0);
+        });
+        assert_eq!(jit.get_vector_parts(0), (else_bits, 0));
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_fcmpe_cset_cmp_fcsel_clamps_negative_scalar_to_zero() {
+        let code: &[u32] = &[
+            0x1E20_22F8, // fcmpe s23, #0.0
+            0x1A9F_D7E0, // cset w0, gt
+            0x0F00_0419, // movi v25.2s, #0
+            0x7100_001F, // cmp w0, #0
+            0x1E39_1EF7, // fcsel s23, s23, s25, ne
+            0xD400_0001, // svc #0
+        ];
+
+        let positive = 0.25f32.to_bits() as u64;
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(23, positive, u64::MAX);
+            j.set_vector_parts(25, u64::MAX, u64::MAX);
+        });
+        assert_eq!(jit.get_vector_parts(23), (positive, 0));
+
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(23, (-0.25f32).to_bits() as u64, u64::MAX);
+            j.set_vector_parts(25, u64::MAX, u64::MAX);
+        });
+        assert_eq!(jit.get_vector_parts(23), (0, 0));
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_str_d_from_rev64_2s_writes_low_64_bits() {
+        // LDR D0, [X0] ; REV64 V0.2S, V0.2S ; STR D0, [X1] ; LDR X2, [X1] ; SVC #0
+        //
+        // A guest can build a 64-bit GPU class value through a vector path and
+        // store it with STR Dn. The scalar memory write must extract the low
+        // 64 bits from XMM, preserving both dwords after the REV64 swap.
+        let code: &[u32] = &[
+            0xFD40_0000,
+            0x0EA0_0800,
+            0xFD00_0020,
+            0xF940_0022,
+            0xD400_0001,
+        ];
+        let mut memory = vec![0u8; 0x3000];
+        for (i, &word) in code.iter().enumerate() {
+            let offset = i * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        memory[0x1000..0x1008].copy_from_slice(&0x0000_B0B5_0000_A140u64.to_le_bytes());
+
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_memory(0x1000, memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_register(0, 0x2000);
+        jit.set_register(1, 0x2010);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(2), 0x0000_A140_0000_B0B5);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_rev32_8h_reverses_halfwords_within_words() {
+        // REV32 V0.8H, V1.8H ; SVC #0
+        let code: &[u32] = &[0x6E60_0820, 0xD400_0001];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(1, 0x0004_0003_0002_0001, 0x0008_0007_0006_0005);
+        });
+        assert_eq!(
+            jit.get_vector_parts(0),
+            (0x0003_0004_0001_0002, 0x0007_0008_0005_0006)
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_vector_reverse_group_family_matches_upstream_sequences() {
+        let code: &[u32] = &[
+            0x4E20_1A00, // REV16 V0.16B, V16.16B
+            0x6E20_0A01, // REV32 V1.16B, V16.16B
+            0x6E60_0A02, // REV32 V2.8H, V16.8H
+            0x4E20_0A03, // REV64 V3.16B, V16.16B
+            0x4E60_0A04, // REV64 V4.8H, V16.8H
+            0x4EA0_0A05, // REV64 V5.4S, V16.4S
+            0xD400_0001, // SVC #0
+        ];
+        let input = core::array::from_fn::<_, 16, _>(|index| index as u8);
+        let pack = |bytes: [u8; 16]| {
+            (
+                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+            )
+        };
+        let jit = run_a64_alu(code, |j| {
+            let (lo, hi) = pack(input);
+            j.set_vector_parts(16, lo, hi);
+        });
+
+        assert_eq!(
+            jit.get_vector_parts(0),
+            pack([1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14])
+        );
+        assert_eq!(
+            jit.get_vector_parts(1),
+            pack([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12])
+        );
+        assert_eq!(
+            jit.get_vector_parts(2),
+            pack([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13])
+        );
+        assert_eq!(
+            jit.get_vector_parts(3),
+            pack([7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8])
+        );
+        assert_eq!(
+            jit.get_vector_parts(4),
+            pack([6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9])
+        );
+        assert_eq!(
+            jit.get_vector_parts(5),
+            pack([4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11])
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_trn1_trn2_all_element_sizes_use_native_x64_sequences() {
+        let code: &[u32] = &[
+            0x4E11_2A00, // TRN1 V0.16B, V16.16B, V17.16B
+            0x4E11_6A01, // TRN2 V1.16B, V16.16B, V17.16B
+            0x4E51_2A02, // TRN1 V2.8H, V16.8H, V17.8H
+            0x4E51_6A03, // TRN2 V3.8H, V16.8H, V17.8H
+            0x4E91_2A04, // TRN1 V4.4S, V16.4S, V17.4S
+            0x4E91_6A05, // TRN2 V5.4S, V16.4S, V17.4S
+            0x4ED1_2A06, // TRN1 V6.2D, V16.2D, V17.2D
+            0x4ED1_6A07, // TRN2 V7.2D, V16.2D, V17.2D
+            0xD400_0001, // SVC #0
+        ];
+        let a = core::array::from_fn::<_, 16, _>(|index| index as u8);
+        let b = core::array::from_fn::<_, 16, _>(|index| 0x80 + index as u8);
+        let pack = |bytes: &[u8; 16]| {
+            (
+                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+            )
+        };
+        let expected = |lane_bytes: usize, part: usize| {
+            let mut result = [0u8; 16];
+            let lane_count = 16 / lane_bytes;
+            for pair in 0..lane_count / 2 {
+                let source_lane = pair * 2 + part;
+                let source_start = source_lane * lane_bytes;
+                let result_a_start = pair * 2 * lane_bytes;
+                let result_b_start = result_a_start + lane_bytes;
+                result[result_a_start..result_a_start + lane_bytes]
+                    .copy_from_slice(&a[source_start..source_start + lane_bytes]);
+                result[result_b_start..result_b_start + lane_bytes]
+                    .copy_from_slice(&b[source_start..source_start + lane_bytes]);
+            }
+            pack(&result)
+        };
+
+        let jit = run_a64_alu(code, |jit| {
+            let (a_lo, a_hi) = pack(&a);
+            let (b_lo, b_hi) = pack(&b);
+            jit.set_vector_parts(16, a_lo, a_hi);
+            jit.set_vector_parts(17, b_lo, b_hi);
+        });
+
+        for (register, lane_bytes, part) in [
+            (0, 1, 0),
+            (1, 1, 1),
+            (2, 2, 0),
+            (3, 2, 1),
+            (4, 4, 0),
+            (5, 4, 1),
+            (6, 8, 0),
+            (7, 8, 1),
+        ] {
+            assert_eq!(
+                jit.get_vector_parts(register),
+                expected(lane_bytes, part),
+                "TRN{} with {}-bit elements",
+                part + 1,
+                lane_bytes * 8
+            );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_frintn_8h_uses_software_fallback() {
+        // FRINTN V0.8H, V1.8H ; SVC #0. Upstream deliberately uses the
+        // software FPRoundInt<u16> fallback instead of host FP16 instructions.
+        let code: &[u32] = &[0x4E79_8820, 0xD400_0001];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(1, 0xc100_be00_4100_3e00, 0x8000_0000_bc00_3c00);
+        });
+        assert_eq!(
+            jit.get_vector_parts(0),
+            (0xc000_c000_4000_4000, 0x8000_0000_bc00_3c00)
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_fmul_vector_4s_dispatches_and_computes() {
+        // FMUL V0.4S, V1.4S, V2.4S ; SVC #0 — regression for the previously
+        // undispatched A64 vector-FP family (AnimH hit 0x6E22DC21,
+        // FMUL V1.4S, ... which fell through to the interpreter / PrefetchAbort).
+        let code: &[u32] = &[0x6E22_DC20, 0xD400_0001];
+        let f = |x: f32| x.to_bits() as u64;
+        // V1 = [1,2,3,4], V2 = [5,6,7,8] → V0 = [5,12,21,32]
+        let mut jit = {
+            let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+            config.enable_cycle_counting = false;
+            config.code_cache_size = 16 * 1024 * 1024;
+            config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+            config.unsafe_optimizations = false;
+            config.global_monitor = None;
+            config.fastmem_pointer = None;
+            config.define_unpredictable_behaviour = false;
+            config.hook_hint_instructions = false;
+            config.processor_id = 0;
+            config.wall_clock_cntpct = false;
+            config.cntfrq_el0 = 600_000_000;
+            config.ctr_el0 = 0x8444_c004;
+            config.dczid_el0 = 4;
+            config.hook_data_cache_operations = false;
+            config.hook_isb = false;
+            config.tpidrro_el0 = None;
+            config.tpidr_el0 = None;
+            config.page_table = None;
+            A64Jit::new(config).unwrap()
+        };
+        jit.set_pc(0x1000);
+        jit.set_vector_parts(1, (f(2.0) << 32) | f(1.0), (f(4.0) << 32) | f(3.0));
+        jit.set_vector_parts(2, (f(6.0) << 32) | f(5.0), (f(8.0) << 32) | f(7.0));
+        let _ = jit.run();
+        assert_eq!(
+            jit.get_vector_parts(0),
+            ((f(12.0) << 32) | f(5.0), (f(32.0) << 32) | f(21.0)),
+            "FMUL V0.4S must be lanewise product"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fp_pairwise_min_max_matches_arm_nan_and_signed_zero_rules() {
+        let code: &[u32] = &[
+            0x2E22_F420, // FMAXP V0.2S, V1.2S, V2.2S
+            0x2EA2_F423, // FMINP V3.2S, V1.2S, V2.2S
+            0x2E22_C424, // FMAXNMP V4.2S, V1.2S, V2.2S
+            0x2EA2_C425, // FMINNMP V5.2S, V1.2S, V2.2S
+            0xD400_0001, // SVC #0
+        ];
+        let qnan = 0x7FC5_4321u64;
+        let one = 1.0f32.to_bits() as u64;
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(1, (one << 32) | qnan, 0);
+            j.set_vector_parts(2, 0x0000_0000_8000_0000, 0);
+        });
+
+        assert_eq!(jit.get_vector_parts(0), (qnan, 0));
+        assert_eq!(jit.get_vector_parts(3), (0x8000_0000_0000_0000 | qnan, 0));
+        assert_eq!(jit.get_vector_parts(4), (one, 0));
+        assert_eq!(jit.get_vector_parts(5), (0x8000_0000_0000_0000 | one, 0));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a64_fp_vector_min_max_matches_arm_nan_and_signed_zero_rules() {
+        let code: &[u32] = &[
+            0x4E22_F420, // FMAX V0.4S, V1.4S, V2.4S
+            0x4EA2_F423, // FMIN V3.4S, V1.4S, V2.4S
+            0x4E22_C424, // FMAXNM V4.4S, V1.4S, V2.4S
+            0x4EA2_C425, // FMINNM V5.4S, V1.4S, V2.4S
+            0xD400_0001, // SVC #0
+        ];
+        let qnan = 0x7FC5_4321u64;
+        let snan = 0x7F81_2345u64;
+        let quiet_snan = 0x7FC1_2345u64;
+        let one = 1.0f32.to_bits() as u64;
+        let two = 2.0f32.to_bits() as u64;
+        let minus_three = (-3.0f32).to_bits() as u64;
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(1, qnan | (snan << 32), 0x8000_0000 | (two << 32));
+            j.set_vector_parts(2, one | (qnan << 32), minus_three << 32);
+        });
+
+        assert_eq!(
+            jit.get_vector_parts(0),
+            (qnan | (quiet_snan << 32), two << 32)
+        );
+        assert_eq!(
+            jit.get_vector_parts(3),
+            (qnan | (quiet_snan << 32), 0x8000_0000 | (minus_three << 32))
+        );
+        assert_eq!(
+            jit.get_vector_parts(4),
+            (one | (quiet_snan << 32), two << 32)
+        );
+        assert_eq!(
+            jit.get_vector_parts(5),
+            (one | (quiet_snan << 32), 0x8000_0000 | (minus_three << 32))
+        );
+        assert_ne!(jit.get_fpsr() & 1, 0, "signaling NaN must set FPSR.IOC");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_jit_creation() {
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, &[0xD4000001])));
+        config.enable_cycle_counting = true;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let jit = A64Jit::new(config);
+        assert!(jit.is_ok(), "JIT creation failed: {:?}", jit.err());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a64_cache_invalidation_matches_a_block_overlapping_in_its_middle() {
+        let code = [
+            0xd280_0020_u32, // movz x0, #1
+            0xd280_0040_u32, // movz x0, #2
+            0xd400_0001_u32, // svc #0
+        ];
+        let mut memory = vec![0_u8; 0x10000];
+        for (index, instruction) in code.into_iter().enumerate() {
+            memory[index * 4..index * 4 + 4].copy_from_slice(&instruction.to_le_bytes());
+        }
+        let memory = Arc::new(Mutex::new(memory));
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0x1000,
+            Arc::clone(&memory),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        let mut jit = A64Jit::new(config).unwrap();
+
+        jit.set_pc(0x1000);
+        let location = LocationDescriptor::new(jit.inner.inner.jit_state.get_unique_hash());
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(0), 2);
+        assert!(jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .cache
+            .contains(&location));
+
+        let entrypoint = jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .cache
+            .get(&location)
+            .unwrap()
+            .entrypoint;
+        jit.inner.inner.jit_state.rsb_ptr = 0;
+        jit.inner.inner.jit_state.rsb_location_descriptors[7] = location.value();
+        jit.inner.inner.jit_state.rsb_codeptrs[7] = entrypoint as u64;
+        assert!(jit
+            .inner
+            .inner
+            .emitter
+            .as_mut()
+            .unwrap()
+            .cache
+            .remove(&location));
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_pc(0x1000);
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert!(!jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .cache
+            .contains(&location));
+
+        jit.inner.inner.jit_state.reset_rsb();
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_pc(0x1000);
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert!(jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .cache
+            .contains(&location));
+
+        memory.lock().unwrap()[4..8].copy_from_slice(&0xd280_0060_u32.to_le_bytes());
+        jit.invalidate_cache_range(0x1004, 4);
+        assert!(jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .cache
+            .contains(&location));
+        assert!(HaltReason::from_bits_truncate(jit.read_halt_reason())
+            .contains(HaltReason::CACHE_INVALIDATION));
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_pc(0x1000);
+
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(0), 3);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a32_cache_invalidation_matches_a_block_overlapping_in_its_middle() {
+        let code = [
+            0xe3a0_0001_u32, // mov r0, #1
+            0xe3a0_0002_u32, // mov r0, #2
+            0xef00_0000_u32, // svc #0
+        ];
+        let mut memory = vec![0_u8; 0x10000];
+        for (index, instruction) in code.into_iter().enumerate() {
+            memory[index * 4..index * 4 + 4].copy_from_slice(&instruction.to_le_bytes());
+        }
+        let memory = Arc::new(Mutex::new(memory));
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0x1000,
+            Arc::clone(&memory),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        let mut jit = A32Jit::new(config).unwrap();
+
+        jit.set_pc(0x1000);
+        let location = LocationDescriptor::new(jit.inner.inner.jit_state.get_unique_hash());
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(0), 2);
+        assert!(jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .cache
+            .contains(&location));
+
+        let entrypoint = jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .cache
+            .get(&location)
+            .unwrap()
+            .entrypoint;
+        jit.inner.inner.jit_state.rsb_ptr = 0;
+        jit.inner.inner.jit_state.rsb_location_descriptors[7] = location.value();
+        jit.inner.inner.jit_state.rsb_codeptrs[7] = entrypoint as u64;
+        assert!(jit
+            .inner
+            .inner
+            .emitter
+            .as_mut()
+            .unwrap()
+            .cache
+            .remove(&location));
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_pc(0x1000);
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert!(!jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .cache
+            .contains(&location));
+
+        jit.inner.inner.jit_state.reset_rsb();
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_pc(0x1000);
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert!(jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .cache
+            .contains(&location));
+
+        memory.lock().unwrap()[4..8].copy_from_slice(&0xe3a0_0003_u32.to_le_bytes());
+        jit.invalidate_cache_range(0x1004, 4);
+        assert!(jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .cache
+            .contains(&location));
+        assert!(HaltReason::from_bits_truncate(jit.read_halt_reason())
+            .contains(HaltReason::CACHE_INVALIDATION));
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_pc(0x1000);
+
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(0), 3);
+    }
+
+    #[test]
+    fn a64_low_code_space_evacuation_resets_the_interface_rsb() {
+        const MINIMUM_REMAINING_CODE_SIZE: usize = 1024 * 1024;
+        let mut memory = vec![0_u8; 0x10000];
+        for offset in [0, 0x100, 0x200] {
+            memory[offset..offset + 4].copy_from_slice(&0xd400_0001_u32.to_le_bytes());
+        }
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_memory(0x1000, memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        let mut jit = A64Jit::new(config).unwrap();
+
+        jit.set_pc(0x1000);
+        let first_location = LocationDescriptor::new(jit.inner.inner.jit_state.get_unique_hash());
+        assert!(jit.run().contains(HaltReason::SVC));
+        let first_entrypoint = jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .lookup_cached_block(first_location)
+            .unwrap();
+
+        {
+            let emitter = jit.inner.inner.emitter.as_mut().unwrap();
+            let capacity = emitter.code.asm.capacity();
+            emitter
+                .code
+                .asm
+                .set_size(capacity - MINIMUM_REMAINING_CODE_SIZE);
+            assert_eq!(emitter.code.space_remaining(), MINIMUM_REMAINING_CODE_SIZE);
+        }
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_pc(0x1100);
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert!(jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .lookup_cached_block(first_location)
+            .is_some());
+        assert!(
+            jit.inner
+                .inner
+                .emitter
+                .as_ref()
+                .unwrap()
+                .code
+                .space_remaining()
+                < MINIMUM_REMAINING_CODE_SIZE
+        );
+
+        jit.inner.inner.jit_state.rsb_ptr = 0;
+        jit.inner.inner.jit_state.rsb_location_descriptors[7] = first_location.value();
+        jit.inner.inner.jit_state.rsb_codeptrs[7] = first_entrypoint as u64;
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_pc(0x1200);
+        assert!(jit.run().contains(HaltReason::SVC));
+
+        assert_eq!(
+            jit.inner.inner.jit_state.rsb_location_descriptors[7],
+            u64::MAX
+        );
+        assert_eq!(jit.inner.inner.jit_state.rsb_codeptrs[7], 0);
+        assert!(jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .lookup_cached_block(first_location)
+            .is_none());
+    }
+
+    #[test]
+    fn a32_low_code_space_evacuation_resets_the_interface_rsb() {
+        const MINIMUM_REMAINING_CODE_SIZE: usize = 1024 * 1024;
+        let mut memory = vec![0_u8; 0x10000];
+        for offset in [0, 0x100, 0x200] {
+            memory[offset..offset + 4].copy_from_slice(&0xef00_0000_u32.to_le_bytes());
+        }
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::from_memory(0x1000, memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        let mut jit = A32Jit::new(config).unwrap();
+
+        jit.set_pc(0x1000);
+        let first_location = LocationDescriptor::new(jit.inner.inner.jit_state.get_unique_hash());
+        assert!(jit.run().contains(HaltReason::SVC));
+        let first_entrypoint = jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .lookup_cached_block(first_location)
+            .unwrap();
+
+        {
+            let emitter = jit.inner.inner.emitter.as_mut().unwrap();
+            let capacity = emitter.code.asm.capacity();
+            emitter
+                .code
+                .asm
+                .set_size(capacity - MINIMUM_REMAINING_CODE_SIZE);
+            assert_eq!(emitter.code.space_remaining(), MINIMUM_REMAINING_CODE_SIZE);
+        }
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_pc(0x1100);
+        assert!(jit.run().contains(HaltReason::SVC));
+        assert!(jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .lookup_cached_block(first_location)
+            .is_some());
+        assert!(
+            jit.inner
+                .inner
+                .emitter
+                .as_ref()
+                .unwrap()
+                .code
+                .space_remaining()
+                < MINIMUM_REMAINING_CODE_SIZE
+        );
+
+        jit.inner.inner.jit_state.rsb_ptr = 0;
+        jit.inner.inner.jit_state.rsb_location_descriptors[7] = first_location.value();
+        jit.inner.inner.jit_state.rsb_codeptrs[7] = first_entrypoint as u64;
+        jit.clear_halt(HaltReason::SVC);
+        jit.set_pc(0x1200);
+        assert!(jit.run().contains(HaltReason::SVC));
+
+        assert_eq!(
+            jit.inner.inner.jit_state.rsb_location_descriptors[7],
+            u64::MAX
+        );
+        assert_eq!(jit.inner.inner.jit_state.rsb_codeptrs[7], 0);
+        assert!(jit
+            .inner
+            .inner
+            .emitter
+            .as_ref()
+            .unwrap()
+            .lookup_cached_block(first_location)
+            .is_none());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a32_public_state_surface_matches_upstream() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(0x1000, &[])));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        let mut jit = A32Jit::new(config).unwrap();
+
+        jit.regs_mut()[0] = 0x1234_5678;
+        jit.regs_mut()[15] = 0x1000;
+        jit.ext_regs_mut()[63] = 0xaabb_ccdd;
+        assert_eq!(jit.regs()[0], 0x1234_5678);
+        assert_eq!(jit.regs()[15], 0x1000);
+        assert_eq!(jit.ext_regs()[63], 0xaabb_ccdd);
+        assert!(!jit.is_executing());
+        assert!(jit.disassemble().contains("generated x86_64 code"));
+
+        jit.reset();
+        assert_eq!(jit.regs(), &[0; 16]);
+        assert_eq!(jit.ext_regs(), &[0; 64]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_jit_register_accessors() {
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, &[])));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+
+        jit.set_pc(0x1000);
+        assert_eq!(jit.get_pc(), 0x1000);
+
+        jit.set_sp(0x7FFF_0000);
+        assert_eq!(jit.get_sp(), 0x7FFF_0000);
+
+        jit.set_register(0, 42);
+        assert_eq!(jit.get_register(0), 42);
+
+        jit.set_register(30, 0xDEAD);
+        assert_eq!(jit.get_register(30), 0xDEAD);
+
+        jit.set_register(31, 0xCAFE);
+        assert_eq!(jit.get_register(31), 0xCAFE);
+        assert_eq!(jit.get_sp(), 0xCAFE);
+
+        let registers = std::array::from_fn(|index| index as u64 * 3);
+        jit.set_registers(registers);
+        assert_eq!(jit.get_registers(), registers);
+
+        jit.set_vector_parts(0, 0x1111, 0x2222);
+        assert_eq!(jit.get_vector_parts(0), (0x1111, 0x2222));
+
+        let vectors = std::array::from_fn(|index| [index as u64, !(index as u64)]);
+        jit.set_vectors(vectors);
+        assert_eq!(jit.get_vectors(), vectors);
+
+        assert!(!jit.is_executing());
+        assert!(jit.disassemble().contains("generated x86_64 code"));
+
+        jit.reset();
+        assert_eq!(jit.get_registers(), [0; 31]);
+        assert_eq!(jit.get_vectors(), [[0; 2]; 32]);
+        assert_eq!(jit.get_sp(), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_halt_execution() {
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, &[])));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let jit = A64Jit::new(config).unwrap();
+
+        jit.halt_execution(HaltReason::EXTERNAL_HALT);
+        // Read back via the jit_state directly
+        let halt = HaltReason::from_bits_truncate(jit.inner.inner.jit_state.halt_reason);
+        assert!(halt.contains(HaltReason::EXTERNAL_HALT));
+
+        jit.clear_halt(HaltReason::EXTERNAL_HALT);
+        let halt = HaltReason::from_bits_truncate(jit.inner.inner.jit_state.halt_reason);
+        assert!(!halt.contains(HaltReason::EXTERNAL_HALT));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn external_halt_stops_a_running_direct_link_loop() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let read_count = Arc::new(AtomicU64::new(0));
+        let runner_count = Arc::clone(&read_count);
+        let (halt_ptr_tx, halt_ptr_rx) = mpsc::sync_channel(0);
+        let (result_tx, result_rx) = mpsc::sync_channel(0);
+
+        let runner = thread::spawn(move || {
+            let code = [
+                0xF940_0020, // ldr x0, [x1]
+                0x17FF_FFFF, // b 0x1000
+            ];
+            let mut config = A64UserConfig::new(Box::new(
+                MockCallbacks::with_memory_read_64_count(0x1000, &code, runner_count),
+            ));
+            config.enable_cycle_counting = false;
+            config.code_cache_size = 16 * 1024 * 1024;
+            config.optimizations = OptimizationFlag::BLOCK_LINKING;
+            config.unsafe_optimizations = false;
+            config.global_monitor = None;
+            config.fastmem_pointer = None;
+            config.define_unpredictable_behaviour = false;
+            config.hook_hint_instructions = false;
+            config.processor_id = 0;
+            config.wall_clock_cntpct = false;
+            config.cntfrq_el0 = 600_000_000;
+            config.ctr_el0 = 0x8444_c004;
+            config.dczid_el0 = 4;
+            config.hook_data_cache_operations = false;
+            config.hook_isb = false;
+            config.tpidrro_el0 = None;
+            config.tpidr_el0 = None;
+            config.page_table = None;
+            let mut jit = A64Jit::new(config).expect("A64 JIT");
+            jit.set_pc(0x1000);
+            jit.set_register(1, 0x1100);
+            halt_ptr_tx
+                .send(jit.halt_reason_ptr() as usize)
+                .expect("halt pointer receiver");
+
+            let halt = jit.run();
+            result_tx.send(halt).expect("halt result receiver");
+        });
+
+        let halt_ptr = halt_ptr_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("JIT construction timed out");
+        let started_deadline = Instant::now() + Duration::from_secs(2);
+        while read_count.load(Ordering::Acquire) < 100 {
+            assert!(
+                Instant::now() < started_deadline,
+                "JIT did not enter the guest loop"
+            );
+            thread::yield_now();
+        }
+
+        let halt_reason = unsafe { &*(halt_ptr as *const AtomicU32) };
+        halt_reason.fetch_or(HaltReason::EXTERNAL_HALT.bits(), Ordering::Release);
+
+        let halt = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("running JIT did not observe EXTERNAL_HALT");
+        assert!(halt.contains(HaltReason::EXTERNAL_HALT));
+        runner.join().expect("JIT runner panicked");
+    }
+
+    #[test]
+    fn test_a64_svc_reports_immediate_and_halts() {
+        let svc_sink = Arc::new(AtomicU32::new(u32::MAX));
+        let code: &[u32] = &[
+            0xD400_04C1, // svc #0x26
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::with_svc_sink(
+            0x1000,
+            code,
+            svc_sink.clone(),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(svc_sink.load(Ordering::Relaxed), 0x26);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_stp_preindex_sp_writes_stack_and_writeback() {
+        let svc_sink = Arc::new(AtomicU32::new(u32::MAX));
+        let mut memory = vec![0u8; 0x3000];
+        let code: &[u32] = &[
+            0xA9BE_7BFD, // stp x29, x30, [sp, #-0x20]!
+            0xD400_0001, // svc #0
+        ];
+        for (index, word) in code.iter().copied().enumerate() {
+            let offset = 0x1000 + index * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let shared_memory = Arc::new(Mutex::new(memory));
+        let callbacks = MockCallbacks::from_shared_memory(0, shared_memory.clone());
+        let mut callbacks = callbacks;
+        callbacks.svc_sink = Some(svc_sink.clone());
+        let mut config = A64UserConfig::new(Box::new(callbacks));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_sp(0x2000);
+        jit.set_register(29, 0x1111_2222_3333_4444);
+        jit.set_register(30, 0x5555_6666_7777_8888);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(svc_sink.load(Ordering::Relaxed), 0);
+        assert_eq!(jit.get_sp(), 0x1fe0);
+        let memory = shared_memory.lock().unwrap();
+        let fp = u64::from_le_bytes(memory[0x1fe0..0x1fe8].try_into().unwrap());
+        let lr = u64::from_le_bytes(memory[0x1fe8..0x1ff0].try_into().unwrap());
+        assert_eq!(fp, 0x1111_2222_3333_4444);
+        assert_eq!(lr, 0x5555_6666_7777_8888);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_fastmem_stp_preindex_sp_writes_stack_and_writeback() {
+        let svc_sink = Arc::new(AtomicU32::new(u32::MAX));
+        let mut memory = vec![0u8; 0x5000];
+        let code: &[u32] = &[
+            0xA9BE_7BFD, // stp x29, x30, [sp, #-0x20]!
+            0xD400_0001, // svc #0
+        ];
+        for (index, word) in code.iter().copied().enumerate() {
+            let offset = 0x1000 + index * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let shared_memory = Arc::new(Mutex::new(memory));
+        let fastmem_pointer = {
+            let mut memory = shared_memory.lock().unwrap();
+            memory.as_mut_ptr()
+        };
+        let callbacks = MockCallbacks::from_shared_memory(0, shared_memory.clone());
+        let mut callbacks = callbacks;
+        callbacks.svc_sink = Some(svc_sink.clone());
+        let mut config = A64UserConfig::new(Box::new(callbacks));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = Some(fastmem_pointer);
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        config.fastmem_address_space_bits = 39;
+        config.silently_mirror_fastmem = false;
+        config.fastmem_exclusive_access = false;
+        config.recompile_on_exclusive_fastmem_failure = true;
+        config.recompile_on_fastmem_failure = true;
+        config.page_table_address_space_bits = 39;
+        config.silently_mirror_page_table = false;
+        config.absolute_offset_page_table = true;
+        config.page_table_pointer_mask = 0;
+        config.page_table_log2_stride = 3;
+        config.detect_misaligned_access_via_page_table = 0;
+        config.only_detect_misalignment_via_page_table_on_page_boundary = false;
+        config.check_halt_on_memory_access = false;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_sp(0x2000);
+        jit.set_register(29, 0x1111_2222_3333_4444);
+        jit.set_register(30, 0x5555_6666_7777_8888);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(svc_sink.load(Ordering::Relaxed), 0);
+        assert_eq!(jit.get_sp(), 0x1fe0);
+        let memory = shared_memory.lock().unwrap();
+        let fp = u64::from_le_bytes(memory[0x1fe0..0x1fe8].try_into().unwrap());
+        let lr = u64::from_le_bytes(memory[0x1fe8..0x1ff0].try_into().unwrap());
+        assert_eq!(fp, 0x1111_2222_3333_4444);
+        assert_eq!(lr, 0x5555_6666_7777_8888);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_svc_result_is_visible_to_cbnz_after_resume() {
+        let svc_sink = Arc::new(AtomicU32::new(u32::MAX));
+        let mut memory = vec![0u8; 0x3000];
+        let code: &[u32] = &[
+            0x9400_0008, // bl 0x1020
+            0x3500_0080, // cbnz w0, 0x1014
+            0x5280_2460, // mov w0, #0x123
+            0xD400_0041, // svc #2
+            0xD420_0000, // brk #0
+            0x5280_8AC0, // mov w0, #0x456
+            0xD400_0061, // svc #3
+            0xD420_0000, // brk #0
+            0xD400_0021, // svc #1
+            0xD65F_03C0, // ret
+        ];
+        for (index, word) in code.iter().copied().enumerate() {
+            let offset = 0x1000 + index * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let shared_memory = Arc::new(Mutex::new(memory));
+        let callbacks = MockCallbacks::from_shared_memory(0, shared_memory);
+        let mut callbacks = callbacks;
+        callbacks.svc_sink = Some(svc_sink.clone());
+        let mut config = A64UserConfig::new(Box::new(callbacks));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+
+        let mut run_until_svc = |jit: &mut A64Jit| {
+            for _ in 0..8 {
+                let halt = jit.run();
+                if halt.contains(HaltReason::SVC) {
+                    return halt;
+                }
+                assert!(
+                    halt.is_empty(),
+                    "unexpected halt={halt:?} pc=0x{:x}",
+                    jit.get_pc()
+                );
+            }
+            panic!("SVC was not reached; pc=0x{:x}", jit.get_pc());
+        };
+
+        let first_halt = run_until_svc(&mut jit);
+        assert!(
+            first_halt.contains(HaltReason::SVC),
+            "first halt={first_halt:?} pc=0x{:x} svc={}",
+            jit.get_pc(),
+            svc_sink.load(Ordering::Relaxed)
+        );
+        assert_eq!(svc_sink.load(Ordering::Relaxed), 1);
+        jit.set_register(0, 0);
+        jit.clear_halt(HaltReason::SVC);
+
+        let second_halt = run_until_svc(&mut jit);
+        assert!(second_halt.contains(HaltReason::SVC));
+        assert_eq!(svc_sink.load(Ordering::Relaxed), 2);
+        assert_eq!(jit.get_register(0), 0x123);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_svc_preserves_x19_across_host_callback() {
+        let code: &[u32] = &[
+            0xD296_4A13, // movz x19, #0xb250
+            0xF2A0_C593, // movk x19, #0x062c, lsl #16
+            0xF2C0_0433, // movk x19, #0x0021, lsl #32
+            0xD400_0001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(19), 0x0000_0021_062C_B250);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_tbl_executes_table_lookup() {
+        let code: &[u32] = &[
+            0x4E02_2003, // tbl v3.16b, {v0.16b, v1.16b}, v2.16b
+            0xD400_0001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_vector_parts(0, 0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908);
+        jit.set_vector_parts(1, 0x1716_1514_1312_1110, 0x1F1E_1D1C_1B1A_1918);
+        jit.set_vector_parts(2, 0x211F_2011_100F_0100, 0x0302_0100_FF20_1E10);
+
+        let halt = jit.run();
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(
+            jit.get_vector_parts(3),
+            (0x001F_0011_100F_0100, 0x0302_0100_0000_1E10)
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_tbx_preserves_default_for_out_of_range_indices() {
+        let code: &[u32] = &[
+            0x4E02_3003, // tbx v3.16b, {v0.16b, v1.16b}, v2.16b
+            0xD400_0001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_vector_parts(0, 0x0706_0504_0302_0100, 0x0F0E_0D0C_0B0A_0908);
+        jit.set_vector_parts(1, 0x1716_1514_1312_1110, 0x1F1E_1D1C_1B1A_1918);
+        jit.set_vector_parts(2, 0x211F_2011_100F_0100, 0x0302_0100_FF20_1E10);
+        jit.set_vector_parts(3, 0xA7A6_A5A4_A3A2_A1A0, 0xAFAE_ADAC_ABAA_A9A8);
+
+        let halt = jit.run();
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(
+            jit.get_vector_parts(3),
+            (0xA71F_A511_100F_0100, 0x0302_0100_ABAA_1E10)
+        );
+    }
+
+    /// Set the architectural Z flag and run b.ne. b.ne should not branch
+    /// because Z=1 means equal.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_bne_with_preset_cpsr_nzcv_z_set() {
+        let code: &[u32] = &[
+            0x54000041, // b.ne pc+8 (target = 0x1008)
+            0xD4000001, // 0x1004: svc #0 (fall-through if b.ne not taken)
+            0xD4000021, // 0x1008: svc #1 (b.ne target)
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_pstate(NZCV_Z);
+        let halt = run_a64_until_svc(&mut jit);
+        assert!(halt.contains(HaltReason::SVC));
+
+        let mut config2 = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config2.enable_cycle_counting = false;
+        config2.code_cache_size = 16 * 1024 * 1024;
+        config2.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config2.unsafe_optimizations = false;
+        config2.global_monitor = None;
+        config2.fastmem_pointer = None;
+        config2.define_unpredictable_behaviour = false;
+        config2.hook_hint_instructions = false;
+        config2.processor_id = 0;
+        config2.wall_clock_cntpct = false;
+        config2.cntfrq_el0 = 600_000_000;
+        config2.ctr_el0 = 0x8444_c004;
+        config2.dczid_el0 = 4;
+        config2.hook_data_cache_operations = false;
+        config2.hook_isb = false;
+        config2.tpidrro_el0 = None;
+        config2.tpidr_el0 = None;
+        config2.page_table = None;
+        let mut jit2 = A64Jit::new(config2).unwrap();
+        jit2.set_pc(0x1000);
+        jit2.set_pstate(0);
+        let halt = run_a64_until_svc(&mut jit2);
+        assert!(halt.contains(HaltReason::SVC));
+
+        assert_eq!(
+            jit.get_pc(),
+            0x1008,
+            "b.ne with Z=1 should NOT branch (fall through to svc #0)"
+        );
+        assert_eq!(
+            jit2.get_pc(),
+            0x100C,
+            "b.ne with Z=0 should branch (to svc #1)"
+        );
+    }
+
+    /// Sanity test: CBZ with x1=0 should branch (jump). x1!=0 should fall through.
+    /// CBZ doesn't go through cpsr_nzcv — it reads the register directly. If this
+    /// works but the cmp+b.ne test fails, the bug is in cpsr_nzcv read path.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_cbz_when_zero_branches() {
+        // 0x1000: cbz x1, pc+8   (encoding: sf=1, opc=0, imm19=2, Rt=1)
+        //   b400003F? No wait. cbz Rt, label:  sf 0110100 imm19 Rt
+        //   sf=1, op=0 (CBZ), imm19=2 (target=pc+8), Rt=1
+        //   Word: 1_0110100_0000000000000000010_00001 = 0xB4000041
+        // 0x1004: svc #0  (fall-through if x1!=0)
+        // 0x1008: svc #1  (cbz target if x1==0)
+        let code: &[u32] = &[
+            0xB4000041, // cbz x1, pc+8
+            0xD4000001, // svc #0
+            0xD4000021, // svc #1
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        // Test 1: x1 == 0, should TAKE branch → svc #1 → PC=0x100C
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_register(1, 0);
+        let halt = run_a64_until_svc(&mut jit);
+        assert!(halt.contains(HaltReason::SVC));
+
+        let mut config2 = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config2.enable_cycle_counting = false;
+        config2.code_cache_size = 16 * 1024 * 1024;
+        config2.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config2.unsafe_optimizations = false;
+        config2.global_monitor = None;
+        config2.fastmem_pointer = None;
+        config2.define_unpredictable_behaviour = false;
+        config2.hook_hint_instructions = false;
+        config2.processor_id = 0;
+        config2.wall_clock_cntpct = false;
+        config2.cntfrq_el0 = 600_000_000;
+        config2.ctr_el0 = 0x8444_c004;
+        config2.dczid_el0 = 4;
+        config2.hook_data_cache_operations = false;
+        config2.hook_isb = false;
+        config2.tpidrro_el0 = None;
+        config2.tpidr_el0 = None;
+        config2.page_table = None;
+        // Test 2: x1 != 0, should NOT branch → svc #0 → PC=0x1008
+        let mut jit2 = A64Jit::new(config2).unwrap();
+        jit2.set_pc(0x1000);
+        jit2.set_register(1, 1);
+        let halt = run_a64_until_svc(&mut jit2);
+        assert!(halt.contains(HaltReason::SVC));
+
+        assert_eq!(jit.get_pc(), 0x100C, "CBZ x1=0 should branch");
+        assert_eq!(jit2.get_pc(), 0x1008, "CBZ x1!=0 should fall through");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_rbit_w() {
+        let code: &[u32] = &[
+            0x5AC0_0020, // rbit w0, w1
+            0xD400_0001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_register(1, 7);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(
+            jit.get_register(0),
+            0xE000_0000,
+            "rbit(7) must reverse to 0xE0000000"
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_rbit_x() {
+        let code: &[u32] = &[
+            0xDAC0_0020, // rbit x0, x1
+            0xD400_0001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_register(1, 7);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(
+            jit.get_register(0),
+            0xE000_0000_0000_0000,
+            "rbit(7) must reverse to 0xE000000000000000",
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_extr_uses_rn_as_high_rm_as_low() {
+        let code: &[u32] = &[
+            0x93D8_FAD6, // extr x22, x22, x24, #0x3e
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_register(22, 0x0123_4567_89AB_CDEF);
+            j.set_register(24, 0x8000_0000_0000_0003);
+        });
+
+        assert_eq!(jit.get_register(22), 0x048D_159E_26AF_37BE);
+    }
+
+    /// `cmp x1, x2` where x1==x2 must set Z=1 so the following `b.ne`
+    /// does not take its branch.
+    #[test]
+    fn test_a64_cmp_w_eq_then_bne_falls_through() {
+        // Code at PC=0x1000:
+        //   0x1000: cmp w1, w2          (0x6B02003F = SUBS WZR, W1, W2)
+        //   0x1004: b.ne pc+8           (0x54000041 = b.ne to 0x100C)
+        //   0x1008: svc #0              (0xD4000001) — fall-through (b.ne not taken): GOOD
+        //   0x100C: svc #1              (0xD4000021) — b.ne taken: BAD
+        // Verify: ARM64 b.ne pc+8 encoding. Imm19 sign-extended * 4 + PC = target.
+        // For target = pc+8, offset = 8, imm19 = 8/4 = 2. Cond NE = 1.
+        // Encoding: 0_1010100_imm19_0_cond = 0x54000040 | (imm19 << 5) | cond
+        // imm19 = 2 → bits 5..23 = 0b0_0000_0000_0000_0000_010 = 0x40
+        // cond = 1 → bits 0..3 = 0b0001
+        // So: 0x54000040 | 0x40 | 1 = 0x54000041 (matches above)
+        let code: &[u32] = &[
+            0xEB02003F, // cmp x1, x2  (Rm=2 — uses BOTH x1 and x2)
+            0x54000041, // b.ne pc+8  (should NOT branch when Z=1)
+            0xD4000001, // svc #0   (success — b.ne fell through)
+            0xD4000021, // svc #1   (failure — b.ne taken when it shouldn't have)
+        ];
+
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_register(1, 0x30444F4D); // STK MOD0 magic value
+        jit.set_register(2, 0x30444F4D);
+
+        let halt = run_a64_until_svc(&mut jit);
+        assert!(
+            halt.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            halt
+        );
+
+        // Now run again with x1 != x2 — b.ne SHOULD take the branch.
+        let mut jit2 = {
+            let mut config2 = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+            config2.enable_cycle_counting = false;
+            config2.code_cache_size = 16 * 1024 * 1024;
+            config2.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+            config2.unsafe_optimizations = false;
+            config2.global_monitor = None;
+            config2.fastmem_pointer = None;
+            config2.define_unpredictable_behaviour = false;
+            config2.hook_hint_instructions = false;
+            config2.processor_id = 0;
+            config2.wall_clock_cntpct = false;
+            config2.cntfrq_el0 = 600_000_000;
+            config2.ctr_el0 = 0x8444_c004;
+            config2.dczid_el0 = 4;
+            config2.hook_data_cache_operations = false;
+            config2.hook_isb = false;
+            config2.tpidrro_el0 = None;
+            config2.tpidr_el0 = None;
+            config2.page_table = None;
+            A64Jit::new(config2)
+        }
+        .unwrap();
+        jit2.set_pc(0x1000);
+        jit2.set_register(1, 0x30444F4D);
+        jit2.set_register(2, 0x99999999); // different
+        let halt = run_a64_until_svc(&mut jit2);
+        assert!(halt.contains(HaltReason::SVC));
+
+        // Final PC tells us which SVC we hit. If b.ne falls through (correct), we
+        // executed the SVC at 0x1008 and the JIT advances PC past it.
+        assert_eq!(
+            jit.get_pc(),
+            0x1008 + 4,
+            "cmp w1,w2 with equal values should set Z=1; b.ne should NOT branch. \
+             Expected SVC at 0x1008 (PC after = 0x100C); got PC=0x{:X}",
+            jit.get_pc()
+        );
+        assert_eq!(
+            jit2.get_pc(),
+            0x100C + 4,
+            "cmp x1,x2 with different values should set Z=0; b.ne should branch"
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_ccmp_immediate_nzcv_controls_conditional_branch() {
+        // Exercise both CCMP paths: compare registers when NE is true, or use
+        // the immediate NZCV value when NE is false.
+        //   cmp  x2, #0
+        //   ccmp w3, w4, #2, ne
+        //   b.cc target
+        let code: &[u32] = &[
+            0xF100_005F,
+            0x7A44_1062,
+            0x5400_0063,
+            0x5280_0000,
+            0xD400_0001,
+            0x5280_0020,
+            0xD400_0001,
+        ];
+
+        let run = |optimizations: OptimizationFlag,
+                   next: u64,
+                   processed: u64,
+                   expected_count: u64,
+                   expected_result: u64| {
+            let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+            config.enable_cycle_counting = false;
+            config.code_cache_size = 16 * 1024 * 1024;
+            config.optimizations = optimizations;
+            config.unsafe_optimizations = false;
+            config.global_monitor = None;
+            config.fastmem_pointer = None;
+            config.define_unpredictable_behaviour = false;
+            config.hook_hint_instructions = false;
+            config.processor_id = 0;
+            config.wall_clock_cntpct = false;
+            config.cntfrq_el0 = 600_000_000;
+            config.ctr_el0 = 0x8444_c004;
+            config.dczid_el0 = 4;
+            config.hook_data_cache_operations = false;
+            config.hook_isb = false;
+            config.tpidrro_el0 = None;
+            config.tpidr_el0 = None;
+            config.page_table = None;
+            let mut jit = A64Jit::new(config).unwrap();
+            jit.set_pc(0x1000);
+            {
+                jit.set_register(2, next);
+                jit.set_register(3, processed);
+                jit.set_register(4, expected_count);
+            }
+            let halt = run_a64_until_svc(&mut jit);
+            assert!(halt.contains(HaltReason::SVC));
+            assert_eq!(jit.get_register(0), expected_result);
+        };
+
+        for optimizations in [
+            OptimizationFlag::NO_OPTIMIZATIONS,
+            OptimizationFlag::ALL_SAFE_OPTIMIZATIONS,
+        ] {
+            // Null next pointer makes CCMP use immediate NZCV=2 (C=1), so CC
+            // is false and execution reaches the first SVC.
+            run(optimizations, 0, 1, 2, 0);
+            // A next pointer and 1 < 2 produce C=0, so CC is true and execution
+            // branches to the second SVC.
+            run(optimizations, 1, 1, 2, 1);
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_sub_w_then_tst_x_bne_observes_zero_extended_result() {
+        let code: &[u32] = &[
+            0x5100_0400, // sub w0, w0, #1
+            0xF240_041F, // tst x0, #3
+            0x5400_0041, // b.ne bad
+            0xD400_0001, // svc #0
+            0xD400_0021, // bad: svc #1
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_register(0, 1);
+
+        let halt = run_a64_until_svc(&mut jit);
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(0), 0);
+        assert_eq!(jit.get_pc(), 0x1010, "b.ne must not branch when x0 is zero");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_return_stack_buffer_wraps_across_repeated_calls() {
+        let code: &[u32] = &[
+            0xD280_0000, // mov x0, #0
+            0xD280_0201, // mov x1, #16
+            0x9400_0004, // loop: bl func
+            0xF100_0421, // subs x1, x1, #1
+            0x54FF_FFC1, // b.ne loop
+            0xD400_0001, // svc #0
+            0x9100_0400, // func: add x0, x0, #1
+            0xD65F_03C0, // ret
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+
+        let halt = run_a64_until_svc(&mut jit);
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(0), 16);
+        assert_eq!(jit.get_register(1), 0);
+        assert_eq!(jit.get_pc(), 0x1018);
+    }
+
+    #[test]
+    fn test_a32_bfc_preserves_low_bits() {
+        let decoded = crate::frontend::a32::decoder::decode_arm(0xE7DF_0E1F);
+        assert_eq!(decoded.id, crate::frontend::a32::decoder::ArmInstId::BFC);
+
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(0x1000, &[0xE7DF_0E1F])));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+
+        jit.set_pc(0x1000);
+        jit.set_register(0, 0x69);
+
+        let halt = jit.step();
+
+        assert!(halt.contains(HaltReason::STEP));
+        assert_eq!(jit.get_pc(), 0x1004);
+        assert_eq!(jit.get_register(0), 0x69);
+    }
+
+    #[test]
+    fn test_a32_clrex_advances_pc_and_clears_exclusive_state() {
+        let decoded = crate::frontend::a32::decoder::decode_arm(0xF57F_F01F);
+        assert_eq!(decoded.id, crate::frontend::a32::decoder::ArmInstId::CLREX);
+
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(0x1000, &[0xF57F_F01F])));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+
+        jit.set_pc(0x1000);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let state = jit
+                .jit_state_ptr()
+                .cast_mut()
+                .cast::<crate::backend::arm64::jit_state::A32JitState>();
+            (*state).exclusive_state = 1;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            jit.inner.inner.jit_state.exclusive_state = 1;
+        }
+
+        let halt = jit.step();
+
+        assert!(halt.contains(HaltReason::STEP));
+        assert_eq!(jit.get_pc(), 0x1004);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let state = jit
+                .jit_state_ptr()
+                .cast::<crate::backend::arm64::jit_state::A32JitState>();
+            assert_eq!((*state).exclusive_state, 0);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            assert_eq!(jit.inner.inner.jit_state.exclusive_state, 0);
+        }
+    }
+
+    #[test]
+    fn test_a32_ubfx_uses_low_nibble_source_register() {
+        let decoded = crate::frontend::a32::decoder::decode_arm(0xE7E3_52D1);
+        assert_eq!(decoded.id, crate::frontend::a32::decoder::ArmInstId::UBFX);
+
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(0x1000, &[0xE7E3_52D1])));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+
+        jit.set_pc(0x1000);
+        jit.set_register(1, 0x20);
+        jit.set_register(3, 0);
+
+        let halt = jit.step();
+
+        assert!(halt.contains(HaltReason::STEP));
+        assert_eq!(jit.get_pc(), 0x1004);
+        assert_eq!(jit.get_register(5), 1);
+    }
+
+    #[test]
+    fn test_a32_cmp_bne_loop_exits_when_equal() {
+        // ADD r7, r7, #1  = E2877001
+        // CMP r4, r7      = E1540007
+        // BNE -12 (to ADD) = 1AFFFFFC
+        // MOV r0, #42     = E3A0002A
+        // SVC #0          = EF000000
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE2877001, // ADD r7, r7, #1
+                0xE1540007, // CMP r4, r7
+                0x1AFFFFFC, // BNE back to ADD
+                0xE3A0002A, // MOV r0, #42
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(4, 5); // r4 = limit
+        jit.set_register(7, 3); // r7 = start counter
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10); // USR mode
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(jit.get_register(7), 5, "r7 should be 5 (loop limit)");
+        assert_eq!(jit.get_register(0), 42, "r0 should be 42 (post-loop MOV)");
+    }
+
+    #[test]
+    fn test_a32_crc32_execution_all_widths_and_polynomials() {
+        for polynomial in [0u32, 0x200] {
+            for size in 0..3u32 {
+                // CRC destination aliases the accumulator; high data bits must be ignored.
+                let word = 0xe100_0042 | polynomial | (size << 21);
+                let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+                    0x1000, &[word, 0xef00_0000],
+                )));
+                config.enable_cycle_counting = false;
+                config.code_cache_size = 16 * 1024 * 1024;
+                config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+                let mut jit = A32Jit::new(config).unwrap();
+                let accumulator = 0x89ab_cdefu32;
+                let data = 0xfedc_ba98u32;
+                let mut expected = accumulator;
+                let divisor = if polynomial == 0 { 0xedb8_8320 } else { 0x82f6_3b78 };
+                for byte in data.to_le_bytes().into_iter().take(1 << size) {
+                    expected ^= byte as u32;
+                    for _ in 0..8 {
+                        expected = (expected >> 1) ^ if expected & 1 != 0 { divisor } else { 0 };
+                    }
+                }
+                jit.set_register(0, accumulator);
+                jit.set_register(2, data);
+                jit.set_register(15, 0x1000);
+                jit.set_cpsr(0xa800_0010);
+                assert!(jit.run().contains(HaltReason::SVC));
+                assert_eq!(jit.get_register(0), expected, "size={size}, polynomial={polynomial}");
+                assert_eq!(jit.get_register(2), data);
+                assert_eq!(jit.get_cpsr(), 0xa800_0010);
+            }
+        }
+    }
+
+    #[test]
+    fn test_a32_scalar_saturation_results_and_q_flag() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE6A7_2011, // SSAT r2, #8, r1
+                0xE6E8_3010, // USAT r3, #8, r0
+                0xE102_4051, // QADD r4, r1, r2
+                0xE6A7_5F36, // SSAT16 r5, #8, r6
+                0xE6E8_7F38, // USAT16 r7, #8, r8
+                0xEF00_0000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(0, u32::MAX);
+        jit.set_register(1, i32::MAX as u32);
+        jit.set_register(6, 0x0100_ff00);
+        jit.set_register(8, 0x0100_ffff);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(2), 127);
+        assert_eq!(jit.get_register(3), 0);
+        assert_eq!(jit.get_register(4), i32::MAX as u32);
+        assert_eq!(jit.get_register(5), 0x007f_ff80);
+        assert_eq!(jit.get_register(7), 0x00ff_0000);
+        assert_ne!(jit.get_cpsr() & (1 << 27), 0, "CPSR.Q must be sticky");
+    }
+
+    #[test]
+    fn test_a32_cmp_bne_loop_with_all_optimizations() {
+        // Same loop but with all optimizations + block linking enabled
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE2877001, // ADD r7, r7, #1
+                0xE1540007, // CMP r4, r7
+                0x1AFFFFFC, // BNE back to ADD
+                0xE3A0002A, // MOV r0, #42
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(4, 5);
+        jit.set_register(7, 3);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(jit.get_register(7), 5, "r7 should be 5 (loop limit)");
+        assert_eq!(jit.get_register(0), 42, "r0 should be 42 (post-loop MOV)");
+    }
+
+    #[test]
+    fn test_a32_cmp_bne_with_vfp_no_getset_elim() {
+        // Same VFP+CMP loop but WITHOUT GetSetElimination
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE2877001, // ADD r7, r7, #1
+                0xEEB48AC0, // VCMPE.F32 s16, s0
+                0xEEF1FA10, // VMRS APSR_nzcv, FPSCR
+                0xE1540007, // CMP r4, r7
+                0x1AFFFFFA, // BNE back
+                0xE3A0002A, // MOV r0, #42
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations =
+            OptimizationFlag::ALL_SAFE_OPTIMIZATIONS & !OptimizationFlag::GET_SET_ELIMINATION;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(4, 5);
+        jit.set_register(7, 3);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(jit.get_register(7), 5, "r7 should be 5");
+        assert_eq!(jit.get_register(0), 42, "r0 should be 42");
+    }
+
+    #[test]
+    fn test_a32_cmp_bne_with_vfp_all_opts() {
+        // Same loop WITH all optimizations including GetSetElimination
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE2877001, // ADD r7, r7, #1
+                0xEEB48AC0, // VCMPE.F32 s16, s0
+                0xEEF1FA10, // VMRS APSR_nzcv, FPSCR
+                0xE1540007, // CMP r4, r7
+                0x1AFFFFFA, // BNE back
+                0xE3A0002A, // MOV r0, #42
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(4, 5);
+        jit.set_register(7, 3);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(jit.get_register(7), 5, "r7 should be 5");
+        assert_eq!(jit.get_register(0), 42, "r0 should be 42");
+    }
+
+    #[test]
+    fn test_vfp_cmp_bne_gse_only() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE2877001, 0xEEB48AC0, 0xEEF1FA10, 0xE1540007, 0x1AFFFFFA, 0xE3A0002A, 0xEF000000,
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::GET_SET_ELIMINATION;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(4, 5);
+        jit.set_register(7, 3);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+        let hr = jit.run();
+        assert!(hr.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(7), 5);
+    }
+
+    #[test]
+    fn test_vfp_cmp_bne_gse_only_single_step_progress() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE2877001, 0xEEB48AC0, 0xEEF1FA10, 0xE1540007, 0x1AFFFFFA, 0xE3A0002A, 0xEF000000,
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::GET_SET_ELIMINATION;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(4, 5);
+        jit.set_register(7, 3);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let mut pcs = Vec::new();
+        let mut r7s = Vec::new();
+        let mut halts = Vec::new();
+        for _ in 0..12 {
+            pcs.push(jit.get_register(15));
+            r7s.push(jit.get_register(7));
+            let hr = jit.step();
+            halts.push(hr);
+            if hr.contains(HaltReason::SVC) {
+                break;
+            }
+            assert!(
+                hr.contains(HaltReason::STEP),
+                "expected step halt, got {:?}",
+                hr
+            );
+        }
+
+        eprintln!("pcs={pcs:08X?} r7s={r7s:?} halts={halts:?}");
+
+        assert_eq!(pcs[0], 0x1000);
+        assert_eq!(r7s[0], 3);
+        assert_eq!(pcs[1], 0x1004);
+        assert_eq!(r7s[1], 4);
+        assert_eq!(pcs[4], 0x1010);
+        assert_eq!(pcs[5], 0x1000, "first BNE should branch back");
+        assert_eq!(r7s[5], 4, "r7 must survive across the loop backedge");
+        assert_eq!(
+            pcs[10], 0x1014,
+            "second BNE should fall through after CMP sets Z"
+        );
+    }
+
+    #[test]
+    fn test_vfp_cmp_bne_gse_only_with_cycle_counting() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE2877001, 0xEEB48AC0, 0xEEF1FA10, 0xE1540007, 0x1AFFFFFA, 0xE3A0002A, 0xEF000000,
+            ],
+        )));
+        config.enable_cycle_counting = true;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::GET_SET_ELIMINATION;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(4, 5);
+        jit.set_register(7, 3);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(jit.get_register(7), 5);
+        assert_eq!(jit.get_register(0), 42);
+    }
+
+    #[test]
+    fn test_vfp_vmrs_apsr_then_bne_uses_equal_flags() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xEEB48AC0, // VCMPE.F32 s16, s0  (0.0 == 0.0 => Z=1, C=1)
+                0xEEF1FA10, // VMRS APSR_nzcv, FPSCR
+                0x1A000000, // BNE +0  (skip next MOV only if Z == 0)
+                0xE3A0002A, // MOV r0, #42
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(
+            jit.get_register(0),
+            42,
+            "BNE must not branch when VMRS copied Z=1 from FPSCR"
+        );
+    }
+
+    /// Directly test the helper used by emit_fp_single_to_fixed_u32 to see
+    /// if the bug is in the helper itself or in arg passing from emitted code.
+    #[test]
+    fn test_fp_single_to_fixed_u32_helper_direct() {
+        let bits = 1920.0f32.to_bits() as u64;
+        let mut fpsr = 0;
+        let got = crate::backend::x64::fp_helpers::fp_single_to_fixed_u32(bits, 0, 0, &mut fpsr);
+        assert_eq!(
+            got, 0x780,
+            "helper for 1920.0f32 should return 0x780, got 0x{:X}",
+            got
+        );
+    }
+
+    /// showed rdynarmic converting 1920.0f32 to u32 as 0xFFFFFFFF instead of
+    /// float should truncate cleanly; saturation must only kick in for inputs
+    /// >= 2^32 or for NaN/negative.
+    #[test]
+    fn test_vcvt_u32_f32_small_positive_float() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xEEBC0AC9, // VCVT.U32.F32 s0, s18  (round-toward-zero form)
+                0xEE100A10, // VMOV r0, s0
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        // s18 = 1920.0f32; bit pattern 0x44F00000.
+        jit.set_ext_reg(18, 1920.0f32.to_bits());
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(
+            jit.get_register(0),
+            0x780,
+            "VCVT.U32.F32 of 1920.0f32 should be 0x780, got 0x{:X}",
+            jit.get_register(0)
+        );
+    }
+
+    #[test]
+    fn test_vcvt_u32_f64_does_not_truncate_to_u16() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xEEBC0BC8, // VCVT.U32.F64 s0, d8
+                0xEE100A10, // VMOV r0, s0
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        let value = 1_000_000.0f64.to_bits();
+        jit.set_ext_reg(16, value as u32);
+        jit.set_ext_reg(17, (value >> 32) as u32);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(jit.get_register(0), 1_000_000);
+    }
+
+    #[test]
+    fn test_vldr_f64_literal_loads_expected_double() {
+        let base = 0x1000u64;
+        let mut memory = vec![0u8; 0x1400];
+        let code = [
+            0xEDDF0BE8u32, // VLDR d16, [pc, #928]
+            0xEF000000u32, // SVC #0
+        ];
+        for (i, &word) in code.iter().enumerate() {
+            let offset = i * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+
+        let literal_addr = (0x13A8u64 - base) as usize;
+        let literal = 268_435_456.0f64.to_bits();
+        memory[literal_addr..literal_addr + 8].copy_from_slice(&literal.to_le_bytes());
+
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::from_memory(base, memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(15, base as u32);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        let got = (jit.get_ext_reg(33) as u64) << 32 | jit.get_ext_reg(32) as u64;
+        assert_eq!(got, literal);
+    }
+
+    #[test]
+    fn test_vmul_f64_with_literal_operand_stays_finite() {
+        let base = 0x1000u64;
+        let mut memory = vec![0u8; 0x1400];
+        let code = [
+            0xEDDF0BE8u32, // VLDR d16, [pc, #928]
+            0xEE288B20u32, // VMUL.F64 d8, d8, d16
+            0xEF000000u32, // SVC #0
+        ];
+        for (i, &word) in code.iter().enumerate() {
+            let offset = i * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+
+        let literal_addr = (0x13A8u64 - base) as usize;
+        let literal = 268_435_456.0f64.to_bits();
+        memory[literal_addr..literal_addr + 8].copy_from_slice(&literal.to_le_bytes());
+
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::from_memory(base, memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        let d8 = 1.56328125f64.to_bits();
+        jit.set_ext_reg(16, d8 as u32);
+        jit.set_ext_reg(17, (d8 >> 32) as u32);
+        jit.set_register(15, base as u32);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        let got_bits = (jit.get_ext_reg(17) as u64) << 32 | jit.get_ext_reg(16) as u64;
+        let got = f64::from_bits(got_bits);
+        let expected = 1.56328125f64 * 268_435_456.0f64;
+        assert!(
+            got.is_finite(),
+            "vmul produced non-finite result: {got_bits:#018X}"
+        );
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn test_vcvt_vsub_vmul_tail_stays_finite() {
+        let base = 0x1000u64;
+        let mut memory = vec![0u8; 0x1400];
+        let code = [
+            0xEDDF0B9Au32, // VLDR d16, [pc, #616]
+            0xEEBC0BC8u32, // VCVT.U32.F64 s0, d8
+            0xEEF81B40u32, // VCVT.F64.U32 d17, s0
+            0xEE781B61u32, // VSUB.F64 d17, d8, d17
+            0xEE218BA0u32, // VMUL.F64 d8, d17, d16
+            0xEF000000u32, // SVC #0
+        ];
+        for (i, &word) in code.iter().enumerate() {
+            let offset = i * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+
+        let literal_addr = (0x1270u64 - base) as usize;
+        let literal = 1_000_000_000.0f64.to_bits();
+        memory[literal_addr..literal_addr + 8].copy_from_slice(&literal.to_le_bytes());
+
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::from_memory(base, memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        let d8 = (1.56328125f64 * 268_435_456.0f64).to_bits();
+        jit.set_ext_reg(16, d8 as u32);
+        jit.set_ext_reg(17, (d8 >> 32) as u32);
+        jit.set_register(15, base as u32);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        let got_bits = (jit.get_ext_reg(17) as u64) << 32 | jit.get_ext_reg(16) as u64;
+        let got = f64::from_bits(got_bits);
+        let expected = 199_999_988.07907104f64;
+        assert!(
+            got.is_finite(),
+            "tail produced non-finite result: {got_bits:#018X}"
+        );
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "got {got}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn test_vcvt_vsub_vmul_loop_reaches_zero_with_backedge() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xEEBC0BC8, // VCVT.U32.F64 s0, d8
+                0xEEF81B40, // VCVT.F64.U32 d17, s0
+                0xEE781B61, // VSUB.F64 d17, d8, d17
+                0xEE218BA0, // VMUL.F64 d8, d17, d16
+                0xEEB58BC0, // VCMPE.F64 d8, #0.0
+                0xEEF1FA10, // VMRS APSR_nzcv, FPSCR
+                0x1AFFFFF8, // BNE back to 0x1000
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        let d8 = (1.56328125f64 * 268_435_456.0f64).to_bits();
+        let d16 = 1_000_000_000.0f64.to_bits();
+        jit.set_ext_reg(16, d8 as u32);
+        jit.set_ext_reg(17, (d8 >> 32) as u32);
+        jit.set_ext_reg(32, d16 as u32);
+        jit.set_ext_reg(33, (d16 >> 32) as u32);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        let got_bits = (jit.get_ext_reg(17) as u64) << 32 | jit.get_ext_reg(16) as u64;
+        let got = f64::from_bits(got_bits);
+        assert_eq!(got, 0.0, "loop should converge exactly to zero");
+    }
+
+    #[test]
+    fn test_vcvt_vsub_vmul_loop_single_step_converges_to_zero() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xEEBC0BC8, // VCVT.U32.F64 s0, d8
+                0xEEF81B40, // VCVT.F64.U32 d17, s0
+                0xEE781B61, // VSUB.F64 d17, d8, d17
+                0xEE218BA0, // VMUL.F64 d8, d17, d16
+                0xEEB58BC0, // VCMPE.F64 d8, #0.0
+                0xEEF1FA10, // VMRS APSR_nzcv, FPSCR
+                0x1AFFFFF8, // BNE back to 0x1000
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        let d8 = (1.56328125f64 * 268_435_456.0f64).to_bits();
+        let d16 = 1_000_000_000.0f64.to_bits();
+        jit.set_ext_reg(16, d8 as u32);
+        jit.set_ext_reg(17, (d8 >> 32) as u32);
+        jit.set_ext_reg(32, d16 as u32);
+        jit.set_ext_reg(33, (d16 >> 32) as u32);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let mut saw_svc = false;
+        for _ in 0..64 {
+            let hr = jit.step();
+            if hr.contains(HaltReason::SVC) {
+                saw_svc = true;
+                break;
+            }
+        }
+
+        assert!(saw_svc, "single-step loop did not reach SVC");
+        let got_bits = (jit.get_ext_reg(17) as u64) << 32 | jit.get_ext_reg(16) as u64;
+        let got = f64::from_bits(got_bits);
+        assert_eq!(got, 0.0, "single-step loop should converge exactly to zero");
+    }
+
+    fn run_vcvt_vsub_vmul_loop_with_opts(optimizations: OptimizationFlag) -> (HaltReason, f64) {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xEEBC0BC8, // VCVT.U32.F64 s0, d8
+                0xEEF81B40, // VCVT.F64.U32 d17, s0
+                0xEE781B61, // VSUB.F64 d17, d8, d17
+                0xEE218BA0, // VMUL.F64 d8, d17, d16
+                0xEEB58BC0, // VCMPE.F64 d8, #0.0
+                0xEEF1FA10, // VMRS APSR_nzcv, FPSCR
+                0x1AFFFFF8, // BNE back to 0x1000
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = optimizations;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        let d8 = (1.56328125f64 * 268_435_456.0f64).to_bits();
+        let d16 = 1_000_000_000.0f64.to_bits();
+        jit.set_ext_reg(16, d8 as u32);
+        jit.set_ext_reg(17, (d8 >> 32) as u32);
+        jit.set_ext_reg(32, d16 as u32);
+        jit.set_ext_reg(33, (d16 >> 32) as u32);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+        let got_bits = (jit.get_ext_reg(17) as u64) << 32 | jit.get_ext_reg(16) as u64;
+        (hr, f64::from_bits(got_bits))
+    }
+
+    #[test]
+    fn test_vcvt_vsub_vmul_loop_no_optimizations() {
+        let (hr, got) = run_vcvt_vsub_vmul_loop_with_opts(OptimizationFlag::NO_OPTIMIZATIONS);
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(got, 0.0, "no-opt loop should converge exactly to zero");
+    }
+
+    #[test]
+    fn test_vcvt_vsub_vmul_loop_block_linking_only() {
+        let (hr, got) = run_vcvt_vsub_vmul_loop_with_opts(OptimizationFlag::BLOCK_LINKING);
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(
+            got, 0.0,
+            "block-linking-only loop should converge exactly to zero"
+        );
+    }
+
+    #[test]
+    fn test_vfp_f64_vmrs_apsr_then_bne_uses_equal_flags() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xEEB58BC0, // VCMPE.F64 d8, #0.0
+                0xEEF1FA10, // VMRS APSR_nzcv, FPSCR
+                0x1A000000, // BNE +0
+                0xE3A0002A, // MOV r0, #42
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_ext_reg(16, 0);
+        jit.set_ext_reg(17, 0);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(
+            jit.get_register(0),
+            42,
+            "BNE must not branch when F64 compare sets Z=1"
+        );
+    }
+
+    #[test]
+    fn test_vfp_f64_vmrs_apsr_then_bne_branches_on_nonzero() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xEEB58BC0, // VCMPE.F64 d8, #0.0
+                0xEEF1FA10, // VMRS APSR_nzcv, FPSCR
+                0x1A000001, // BNE +1
+                0xE3A0002A, // MOV r0, #42
+                0xEF000000, // SVC #0
+                0xE3A00063, // MOV r0, #99
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        let d8 = 1.0f64.to_bits();
+        jit.set_ext_reg(16, d8 as u32);
+        jit.set_ext_reg(17, (d8 >> 32) as u32);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(
+            jit.get_register(0),
+            99,
+            "BNE must branch when F64 compare sets Z=0"
+        );
+    }
+
+    #[test]
+    fn test_vcvt_vsub_vmul_five_unrolled_iterations_reach_zero() {
+        let mut code = Vec::new();
+        for _ in 0..5 {
+            code.extend_from_slice(&[
+                0xEEBC0BC8, // VCVT.U32.F64 s0, d8
+                0xEEF81B40, // VCVT.F64.U32 d17, s0
+                0xEE781B61, // VSUB.F64 d17, d8, d17
+                0xEE218BA0, // VMUL.F64 d8, d17, d16
+            ]);
+        }
+        code.extend_from_slice(&[
+            0xEEB58BC0, // VCMPE.F64 d8, #0.0
+            0xEEF1FA10, // VMRS APSR_nzcv, FPSCR
+            0x1A000001, // BNE +1
+            0xE3A0002A, // MOV r0, #42
+            0xEF000000, // SVC #0
+            0xE3A00063, // MOV r0, #99
+            0xEF000000, // SVC #0
+        ]);
+
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(0x1000, &code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        let d8 = (1.56328125f64 * 268_435_456.0f64).to_bits();
+        let d16 = 1_000_000_000.0f64.to_bits();
+        jit.set_ext_reg(16, d8 as u32);
+        jit.set_ext_reg(17, (d8 >> 32) as u32);
+        jit.set_ext_reg(32, d16 as u32);
+        jit.set_ext_reg(33, (d16 >> 32) as u32);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        let got_bits = (jit.get_ext_reg(17) as u64) << 32 | jit.get_ext_reg(16) as u64;
+        let got = f64::from_bits(got_bits);
+        assert_eq!(
+            jit.get_register(0),
+            42,
+            "unrolled F64 tail should reach zero and not branch; d8={got} ({got_bits:#018X})"
+        );
+        assert_eq!(
+            got, 0.0,
+            "unrolled F64 tail should end at 0.0, got {got} ({got_bits:#018X})"
+        );
+    }
+
+    fn run_unrolled_vcvt_vsub_vmul_iterations(iterations: usize) -> f64 {
+        let mut code = Vec::new();
+        for _ in 0..iterations {
+            code.extend_from_slice(&[
+                0xEEBC0BC8, // VCVT.U32.F64 s0, d8
+                0xEEF81B40, // VCVT.F64.U32 d17, s0
+                0xEE781B61, // VSUB.F64 d17, d8, d17
+                0xEE218BA0, // VMUL.F64 d8, d17, d16
+            ]);
+        }
+        code.push(0xEF000000); // SVC #0
+
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(0x1000, &code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        let d8 = (1.56328125f64 * 268_435_456.0f64).to_bits();
+        let d16 = 1_000_000_000.0f64.to_bits();
+        jit.set_ext_reg(16, d8 as u32);
+        jit.set_ext_reg(17, (d8 >> 32) as u32);
+        jit.set_ext_reg(32, d16 as u32);
+        jit.set_ext_reg(33, (d16 >> 32) as u32);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        let got_bits = (jit.get_ext_reg(17) as u64) << 32 | jit.get_ext_reg(16) as u64;
+        f64::from_bits(got_bits)
+    }
+
+    #[test]
+    fn test_vcvt_vsub_vmul_unrolled_progression_matches_expected_values() {
+        let expected = [
+            199_999_988.07907104f64,
+            79_071_044.921875f64,
+            921_875_000.0f64,
+            0.0f64,
+            0.0f64,
+        ];
+        for (iterations, expected_value) in (1usize..=5).zip(expected) {
+            let got = run_unrolled_vcvt_vsub_vmul_iterations(iterations);
+            assert!(
+                (got - expected_value).abs() < 1e-6,
+                "iteration {iterations}: got {got}, expected {expected_value}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a32_set_cpsr_nzc_empty_marker_backend_path() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE3A01001, // MOV  r1, #1
+                0xE1B000A1, // MOVS r0, r1, LSR #1  => result=0, carry=1
+                0xE2A22000, // ADC  r2, r2, #0      => consumes carry only
+                0xEF000000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::GET_SET_ELIMINATION;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(2, 41);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(
+            jit.get_register(2),
+            42,
+            "ADC must consume carry after GSE rewrites dead NZ"
+        );
+    }
+
+    #[test]
+    fn test_a32_cmp_addhs_subhs_division_tail_with_all_optimizations() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE1500101, // CMP   r0, r1, LSL #2
+                0x22833004, // ADDHS r3, r3, #4
+                0x20400101, // SUBHS r0, r0, r1, LSL #2
+                0xE1500081, // CMP   r0, r1, LSL #1
+                0x22833002, // ADDHS r3, r3, #2
+                0x20400081, // SUBHS r0, r0, r1, LSL #1
+                0xE1500001, // CMP   r0, r1
+                0x22833001, // ADDHS r3, r3, #1
+                0x20400001, // SUBHS r0, r0, r1
+                0xE1A04000, // MOV   r4, r0   ; remainder
+                0xE1A00003, // MOV   r0, r3   ; quotient
+                0xEF000000, // SVC   #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(0, 13); // dividend
+        jit.set_register(1, 3); // divisor
+        jit.set_register(3, 0); // quotient accumulator
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(jit.get_register(0), 4, "quotient must be 4");
+        assert_eq!(jit.get_register(4), 1, "remainder must be 1");
+    }
+
+    fn run_a32_rtld_udivmod(dividend: u32, divisor: u32) -> (u32, u32) {
+        // This includes the CLZ-based computed `bx ip` dispatch, which is the
+        // part most likely to differ from the simpler hand-written tail test.
+        let mut code = vec![
+            0xE3510001, 0x3A000073, 0x0A00006F, 0xE1500001, 0x3A00006A, 0xE16FCF10, 0xE16F3F11,
+            0xE043300C, 0xE28FCD06, 0xE04CC103, 0xE04CC183, 0xE3A03000, 0xE12FFF1C, 0xE1500F81,
+            0x22833102, 0x20400F81, 0xE1500F01, 0x22833101, 0x20400F01, 0xE1500E81, 0x22833202,
+            0x20400E81, 0xE1500E01, 0x22833201, 0x20400E01, 0xE1500D81, 0x22833302, 0x20400D81,
+            0xE1500D01, 0x22833301, 0x20400D01, 0xE1500C81, 0x22833402, 0x20400C81, 0xE1500C01,
+            0x22833401, 0x20400C01, 0xE1500B81, 0x22833502, 0x20400B81, 0xE1500B01, 0x22833501,
+            0x20400B01, 0xE1500A81, 0x22833602, 0x20400A81, 0xE1500A01, 0x22833601, 0x20400A01,
+            0xE1500981, 0x22833702, 0x20400981, 0xE1500901, 0x22833701, 0x20400901, 0xE1500881,
+            0x22833802, 0x20400881, 0xE1500801, 0x22833801, 0x20400801, 0xE1500781, 0x22833902,
+            0x20400781, 0xE1500701, 0x22833901, 0x20400701, 0xE1500681, 0x22833A02, 0x20400681,
+            0xE1500601, 0x22833A01, 0x20400601, 0xE1500581, 0x22833B02, 0x20400581, 0xE1500501,
+            0x22833B01, 0x20400501, 0xE1500481, 0x22833C02, 0x20400481, 0xE1500401, 0x22833C01,
+            0x20400401, 0xE1500381, 0x22833080, 0x20400381, 0xE1500301, 0x22833040, 0x20400301,
+            0xE1500281, 0x22833020, 0x20400281, 0xE1500201, 0x22833010, 0x20400201, 0xE1500181,
+            0x22833008, 0x20400181, 0xE1500101, 0x22833004, 0x20400101, 0xE1500081, 0x22833002,
+            0x20400081, 0xE1500001, 0x22833001, 0x20400001, 0xE5820000, 0xE1A00003, 0xE12FFF1E,
+            0xE5820000, 0xE3A00000, 0xE12FFF1E, 0xE3A03000, 0xE5823000, 0xE12FFF1E, 0xE3A00000,
+            0xEAFFFFFF, 0xE12FFF1E,
+        ];
+        let base = 0x1000u64;
+        let svc_addr = base + (code.len() as u64) * 4;
+        code.push(0xEF00_0000); // SVC #0
+
+        let callbacks = MockCallbacks::new(base, &code);
+        let memory = callbacks.memory.clone();
+        let mut config = A32UserConfig::new(Box::new(callbacks));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        let remainder_addr = base + 0x800;
+        jit.set_register(0, dividend);
+        jit.set_register(1, divisor);
+        jit.set_register(2, remainder_addr as u32);
+        jit.set_register(15, base as u32);
+        jit.set_register(14, svc_addr as u32);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        let quotient = jit.get_register(0);
+        let remainder_off = (remainder_addr - base) as usize;
+        let memory = memory.lock().expect("mock memory poisoned");
+        let remainder =
+            u32::from_le_bytes(memory[remainder_off..remainder_off + 4].try_into().unwrap());
+        (quotient, remainder)
+    }
+
+    fn run_a32_rtld_lookup_in_main(symbol_addr: u32) -> u32 {
+        const RTLD_BASE: u32 = 0x0020_0000;
+        const MAIN_BASE: u32 = 0x0020_6000;
+        const RTLD_MODULE_OBJ: u32 = 0x0020_51F8;
+        const MAIN_MODULE_OBJ: u32 = 0x00ED_F000;
+        const RTLD_BUCKETS: u32 = 0x0020_4198;
+        const RTLD_CHAINS: u32 = 0x0020_41DC;
+        const RTLD_STRTAB: u32 = 0x0020_44D8;
+        const RTLD_SYMTAB: u32 = 0x0020_4288;
+        const RTLD_NBUCKET: u32 = 0x0000_0011;
+        const MAIN_BUCKETS: u32 = 0x00D4_3EF8;
+        const MAIN_CHAINS: u32 = 0x00D4_471C;
+        const MAIN_STRTAB: u32 = 0x00D4_8C38;
+        const MAIN_SYMTAB: u32 = 0x00D4_55A8;
+        const MAIN_NBUCKET: u32 = 0x0000_0209;
+        const LOOKUP_IN_MODULE: u32 = 0x0020_0998;
+
+        let rtld = std::fs::read("/home/vricosti/Dev/emulators/ruzu/1/0x00200000_rtld.bin")
+            .expect("rtld dump must exist");
+        let main = std::fs::read("/home/vricosti/Dev/emulators/ruzu/1/0x00206000_main.bin")
+            .expect("main dump must exist");
+
+        let mem_len = (MAIN_BASE - RTLD_BASE) as usize + main.len() + 0x1000;
+        let mut memory = vec![0u8; mem_len];
+        memory[..rtld.len()].copy_from_slice(&rtld);
+        let main_off = (MAIN_BASE - RTLD_BASE) as usize;
+        memory[main_off..main_off + main.len()].copy_from_slice(&main);
+
+        let write32 = |mem: &mut [u8], addr: u32, value: u32| {
+            let off = (addr - RTLD_BASE) as usize;
+            mem[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        };
+
+        // Seed the runtime-built rtld/main module objects with the live values captured from ruzu.
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x10, RTLD_BASE);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x28, RTLD_BUCKETS);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x2C, RTLD_CHAINS);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x30, RTLD_STRTAB);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x34, RTLD_SYMTAB);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x54, RTLD_NBUCKET);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x10, MAIN_BASE);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x28, MAIN_BUCKETS);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x2C, MAIN_CHAINS);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x30, MAIN_STRTAB);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x34, MAIN_SYMTAB);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x54, MAIN_NBUCKET);
+
+        let svc_addr = RTLD_BASE as u64 + memory.len() as u64 - 4;
+        let svc_off = (svc_addr as u32 - RTLD_BASE) as usize;
+        memory[svc_off..svc_off + 4].copy_from_slice(&0xEF00_0000u32.to_le_bytes());
+
+        let memory = Arc::new(Mutex::new(memory));
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            RTLD_BASE as u64,
+            memory.clone(),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(0, MAIN_MODULE_OBJ);
+        jit.set_register(1, symbol_addr);
+        jit.set_register(13, svc_addr as u32 - 0x100);
+        jit.set_register(14, svc_addr as u32);
+        jit.set_register(15, LOOKUP_IN_MODULE);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        jit.get_register(0)
+    }
+
+    fn run_a32_rtld_global_lookup(symbol_addr: u32) -> u32 {
+        const RTLD_BASE: u32 = 0x0020_0000;
+        const LIST_HEAD: u32 = 0x0020_51E8;
+        const RTLD_MODULE_OBJ: u32 = 0x0020_51F8;
+        const MAIN_MODULE_OBJ: u32 = 0x00ED_F000;
+        const GLOBAL_LOOKUP: u32 = 0x0020_08D0;
+
+        let rtld = std::fs::read("/home/vricosti/Dev/emulators/ruzu/1/0x00200000_rtld.bin")
+            .expect("rtld dump must exist");
+        let main = std::fs::read("/home/vricosti/Dev/emulators/ruzu/1/0x00206000_main.bin")
+            .expect("main dump must exist");
+
+        let mut memory = vec![0u8; (0x0020_6000u32 - RTLD_BASE) as usize + main.len() + 0x1000];
+        memory[..rtld.len()].copy_from_slice(&rtld);
+        let main_off = (0x0020_6000u32 - RTLD_BASE) as usize;
+        memory[main_off..main_off + main.len()].copy_from_slice(&main);
+
+        let write32 = |mem: &mut [u8], addr: u32, value: u32| {
+            let off = (addr - RTLD_BASE) as usize;
+            mem[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        };
+
+        // Minimal live module list: head -> rtld -> main -> head.
+        write32(&mut memory, LIST_HEAD + 0x0, MAIN_MODULE_OBJ);
+        write32(&mut memory, LIST_HEAD + 0x4, RTLD_MODULE_OBJ);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x0, LIST_HEAD);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x4, MAIN_MODULE_OBJ);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x0, RTLD_MODULE_OBJ);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x4, LIST_HEAD);
+
+        // Reuse the live hash-table fields needed by 0x200998 for both modules.
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x10, 0x0020_0000);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x28, 0x0020_4198);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x2C, 0x0020_41DC);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x30, 0x0020_44D8);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x34, 0x0020_4288);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x54, 0x0000_0011);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x10, 0x0020_6000);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x28, 0x00D4_3EF8);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x2C, 0x00D4_471C);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x30, 0x00D4_8C38);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x34, 0x00D4_55A8);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x54, 0x0000_0209);
+
+        let svc_addr = RTLD_BASE as u64 + memory.len() as u64 - 4;
+        let svc_off = (svc_addr as u32 - RTLD_BASE) as usize;
+        memory[svc_off..svc_off + 4].copy_from_slice(&0xEF00_0000u32.to_le_bytes());
+
+        let memory = Arc::new(Mutex::new(memory));
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            RTLD_BASE as u64,
+            memory.clone(),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(0, symbol_addr);
+        jit.set_register(13, svc_addr as u32 - 0x100);
+        jit.set_register(14, svc_addr as u32);
+        jit.set_register(15, GLOBAL_LOOKUP);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        jit.get_register(0)
+    }
+
+    fn run_a32_rtld_symbol_resolve(
+        symbol_offset: u32,
+        flags: u32,
+        optimizations: OptimizationFlag,
+    ) -> (u32, u32) {
+        const RTLD_BASE: u32 = 0x0020_0000;
+        const LIST_HEAD: u32 = 0x0020_51E8;
+        const RTLD_MODULE_OBJ: u32 = 0x0020_51F8;
+        const MAIN_MODULE_OBJ: u32 = 0x00ED_F000;
+        const RESOLVE_SYMBOL: u32 = 0x0020_0F18;
+        const OUT_ADDR: u32 = 0x0020_5800;
+
+        let rtld = std::fs::read("/home/vricosti/Dev/emulators/ruzu/1/0x00200000_rtld.bin")
+            .expect("rtld dump must exist");
+        let main = std::fs::read("/home/vricosti/Dev/emulators/ruzu/1/0x00206000_main.bin")
+            .expect("main dump must exist");
+
+        let mut memory = vec![0u8; (0x0020_6000u32 - RTLD_BASE) as usize + main.len() + 0x4000];
+        memory[..rtld.len()].copy_from_slice(&rtld);
+        let main_off = (0x0020_6000u32 - RTLD_BASE) as usize;
+        memory[main_off..main_off + main.len()].copy_from_slice(&main);
+
+        let write32 = |mem: &mut [u8], addr: u32, value: u32| {
+            let off = (addr - RTLD_BASE) as usize;
+            mem[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        };
+
+        write32(&mut memory, LIST_HEAD + 0x0, 0x022C_8000);
+        write32(&mut memory, LIST_HEAD + 0x4, RTLD_MODULE_OBJ);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x0, LIST_HEAD);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x4, MAIN_MODULE_OBJ);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x0, RTLD_MODULE_OBJ);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x4, 0x0168_47D0);
+
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x10, 0x0020_0000);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x28, 0x0020_4198);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x2C, 0x0020_41DC);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x30, 0x0020_44D8);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x34, 0x0020_4288);
+        write32(&mut memory, RTLD_MODULE_OBJ + 0x54, 0x0000_0011);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x10, 0x0020_6000);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x28, 0x00D4_3EF8);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x2C, 0x00D4_471C);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x30, 0x00D4_8C38);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x34, 0x00D4_55A8);
+        write32(&mut memory, MAIN_MODULE_OBJ + 0x54, 0x0000_0209);
+        write32(&mut memory, OUT_ADDR, 0);
+
+        let svc_addr = RTLD_BASE as u64 + memory.len() as u64 - 4;
+        let svc_off = (svc_addr as u32 - RTLD_BASE) as usize;
+        memory[svc_off..svc_off + 4].copy_from_slice(&0xEF00_0000u32.to_le_bytes());
+
+        let memory = Arc::new(Mutex::new(memory));
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            RTLD_BASE as u64,
+            memory.clone(),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = optimizations;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        let sp = svc_addr as u32 - 0x200;
+        jit.set_register(0, RTLD_MODULE_OBJ);
+        jit.set_register(1, OUT_ADDR);
+        jit.set_register(2, symbol_offset);
+        jit.set_register(13, sp);
+        jit.set_register(14, svc_addr as u32);
+        jit.set_register(15, RESOLVE_SYMBOL);
+        jit.set_cpsr(0x10);
+        {
+            let mut memory = memory.lock().expect("mock memory poisoned");
+            let off = (sp + 0x24 - RTLD_BASE) as usize;
+            memory[off..off + 4].copy_from_slice(&flags.to_le_bytes());
+        }
+
+        let hr = jit.run();
+
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        let result = jit.get_register(0);
+        let memory = memory.lock().expect("mock memory poisoned");
+        let out_off = (OUT_ADDR - RTLD_BASE) as usize;
+        let resolved = u32::from_le_bytes(memory[out_off..out_off + 4].try_into().unwrap());
+        (result, resolved)
+    }
+
+    #[test]
+    fn test_a32_rtld_udivmod_dispatch_with_all_optimizations() {
+        for (dividend, divisor) in [
+            (13, 3),
+            (0x0015_1875, 0x2011),
+            (0x0CDD_61E4, 0x69),
+            (0x0E73_EA73, 0x65),
+            (0x0FA9_DE90, 0x69),
+        ] {
+            let (q, r) = run_a32_rtld_udivmod(dividend, divisor);
+            assert_eq!(
+                q,
+                dividend / divisor,
+                "quotient mismatch for {:#x}/{:#x}",
+                dividend,
+                divisor
+            );
+            assert_eq!(
+                r,
+                dividend % divisor,
+                "remainder mismatch for {:#x}/{:#x}",
+                dividend,
+                divisor
+            );
+        }
+    }
+
+    // The four rtld tests below replay real RTLD memory captured from a live
+    // emulators/ruzu/1/ that are not checked into the repo, so they are
+    // #[ignore]d by default. Run with `cargo test -- --ignored` on a machine
+    // that has the dumps.
+    #[test]
+    #[ignore = "requires local rtld/main .bin dumps not checked into the repo"]
+    fn test_a32_rtld_lookup_in_main_finds_nn_detail_init_libc0() {
+        let result = run_a32_rtld_lookup_in_main(0x0020_4502);
+        assert_eq!(result, 0x00D4_8B58);
+    }
+
+    #[test]
+    #[ignore = "requires local rtld/main .bin dumps not checked into the repo"]
+    fn test_a32_rtld_global_lookup_finds_nn_detail_init_libc0() {
+        let result = run_a32_rtld_global_lookup(0x0020_4502);
+        assert_eq!(result, 0x0020_629C);
+    }
+
+    #[test]
+    #[ignore = "requires local rtld/main .bin dumps not checked into the repo"]
+    fn test_a32_rtld_resolve_symbol_finds_nn_detail_init_libc0() {
+        let (result, resolved) =
+            run_a32_rtld_symbol_resolve(0x2A, 0, OptimizationFlag::ALL_SAFE_OPTIMIZATIONS);
+        assert_eq!(result, 1);
+        assert_eq!(resolved, 0x0020_629C);
+    }
+
+    #[test]
+    #[ignore = "requires local rtld/main .bin dumps not checked into the repo"]
+    fn test_a32_rtld_resolve_symbol_finds_nn_detail_init_libc0_no_opts() {
+        let (result, resolved) =
+            run_a32_rtld_symbol_resolve(0x2A, 0, OptimizationFlag::NO_OPTIMIZATIONS);
+        assert_eq!(result, 1);
+        assert_eq!(resolved, 0x0020_629C);
+    }
+
+    #[test]
+    fn test_a32_tst_imm_beq_takes_zero_path() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE3A08000, // mov r8, #0
+                0xE3180C03, // tst r8, #0x300
+                0x0A000001, // beq +1
+                0xE3A00000, // mov r0, #0
+                0xEF000000, // svc 0
+                0xE3A00001, // mov r0, #1
+                0xEF000000, // svc 0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(15, 0x1000);
+        jit.set_register(14, 0x2000);
+        jit.set_cpsr(0x10);
+
+        let hr = jit.run();
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(jit.get_register(0), 1);
+    }
+
+    #[test]
+    fn test_thumb32_tst_imm_beq_uses_result_nz() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xF011_2100, // movs r1, #0; first half of tst.w r1, #0x55
+                0xD001_0F55, // second half of tst.w; beq +1
+                0xDF00_2000, // movs r0, #0; svc 0
+                0xDF00_2001, // movs r0, #1; svc 0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(15, 0x1000);
+        jit.set_register(14, 0x2000);
+        jit.set_cpsr(0x30);
+
+        let hr = jit.run();
+        assert!(
+            hr.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            hr
+        );
+        assert_eq!(jit.get_register(0), 1);
+    }
+
+    #[test]
+    fn test_vfp_cmp_bne_const_prop_only() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE2877001, 0xEEB48AC0, 0xEEF1FA10, 0xE1540007, 0x1AFFFFFA, 0xE3A0002A, 0xEF000000,
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::CONST_PROP;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(4, 5);
+        jit.set_register(7, 3);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+        let hr = jit.run();
+        assert!(hr.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(7), 5);
+    }
+
+    #[test]
+    fn test_vfp_cmp_bne_block_linking_only() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xE2877001, 0xEEB48AC0, 0xEEF1FA10, 0xE1540007, 0x1AFFFFFA, 0xE3A0002A, 0xEF000000,
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::BLOCK_LINKING;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).unwrap();
+        jit.set_register(4, 5);
+        jit.set_register(7, 3);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+        let hr = jit.run();
+        assert!(hr.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(7), 5);
+    }
+
+    /// Regression test for the AArch64 newlib `strchr` position-extract bug
+    /// at NRO 0x80E3C714 (STK skins/music wedge).
+    ///
+    /// Runs the exact instruction sequence from the strchr inner loop +
+    /// position-extract block, with strchr(s=path, c=':') applied to a
+    /// 32-byte-aligned 31-character path that ends with a NUL terminator at
+    /// byte 31. Target ':' is NOT in the path. Expected return: x3 (lower 64
+    /// bits of v17 after the position-extract) = 0x8000_0000_0000_0000, which
+    /// rbit/clz/tst-then-csel translates into strchr returning NULL.
+    ///
+    /// Two coordinated fixes (both upstream-faithful) were required:
+    /// 1. `Block::inst_real_return_type` chases through Identity arg chains
+    ///    to recover the real underlying type (mirrors upstream
+    ///    `Inst::GetType()` microinstruction.cpp:624-628). Used by
+    ///    `inst_info` build in `a64_emit_x64.rs::compile()` so spill reloads
+    ///    of Identity-aliased 128-bit vectors use `movaps`, not `movsd`.
+    /// 2. `floating_point_conversion_integer.rs::fmov_float_gen` now uses
+    ///    `vector_get_element` to extract the proper-typed scalar (mirrors
+    ///    upstream `Vpart_scalar` impl.cpp:202-210), instead of feeding the
+    ///    full U128 from `v_scalar_read` into a U64-typed `set_x`.
+    ///
+    /// BIF uses upstream-faithful XOR-chain form `r = Vd ^ ((Vd ^ Vn) & ~Vm)`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_strchr_position_extract_block() {
+        // Position-extract block — same opcodes as NRO 0x80E3C6F4..0x80E3C72C.
+        // Inputs are pre-loaded into v0/v1/v2/v7/v16; the JIT runs cmeq+cmhs+
+        // orr+umaxp (loop body) then BIF/AND/ADDP/ADDP and reads back x3.
+        let code: &[u32] = &[
+            0x6E208C25, // cmeq v5.16b, v1.16b, v0.16b
+            0x6E208C46, // cmeq v6.16b, v2.16b, v0.16b
+            0x6E213CA3, // cmhs v3.16b, v5.16b, v1.16b
+            0x6E223CC4, // cmhs v4.16b, v6.16b, v2.16b
+            0x6EE71CA3, // bif  v3.16b, v5.16b, v7.16b
+            0x6EE71CC4, // bif  v4.16b, v6.16b, v7.16b
+            0x4E301C71, // and  v17.16b, v3.16b, v16.16b
+            0x4E301C92, // and  v18.16b, v4.16b, v16.16b
+            0x4E32BE31, // addp v17.16b, v17.16b, v18.16b
+            0x4E32BE31, // addp v17.16b, v17.16b, v18.16b
+            0x4E083E23, // mov  x3, v17.d[0]
+            0xD4000001, // svc  #0
+        ];
+
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+
+        // v0 = ':' broadcast (target byte for strchr).
+        let target: u8 = 0x3A;
+        let v0_lane: u64 = u64::from_le_bytes([
+            target, target, target, target, target, target, target, target,
+        ]);
+        jit.set_vector_parts(0, v0_lane, v0_lane);
+
+        // v1 = first 16 bytes of "//share/supertuxkart/data/skins\0":
+        // "//share/supertux" (no NUL, no ':')
+        let v1_lo = u64::from_le_bytes(*b"//share/");
+        let v1_hi = u64::from_le_bytes(*b"supertux");
+        jit.set_vector_parts(1, v1_lo, v1_hi);
+
+        // v2 = next 16 bytes: "kart/data/skins" + NUL at byte 31 (= byte 15 of v2).
+        let v2_lo = u64::from_le_bytes(*b"kart/dat");
+        let v2_hi = u64::from_le_bytes(*b"a/skins\0");
+        jit.set_vector_parts(2, v2_lo, v2_hi);
+
+        // v7 = (v16 + v16) per u32 lane — see prologue at 0x80E3C69C.
+        // v16 broadcasts 0xC0300C03 → bytes per lane [0x03,0x0C,0x30,0xC0].
+        // v7 = v16 + v16 → 0x80601806 → bytes [0x06,0x18,0x60,0x80].
+        let v16_lane: u32 = 0xC030_0C03;
+        let v7_lane: u32 = v16_lane.wrapping_add(v16_lane); // 0x8060_1806
+        let v16_64 = (v16_lane as u64) | ((v16_lane as u64) << 32);
+        let v7_64 = (v7_lane as u64) | ((v7_lane as u64) << 32);
+        jit.set_vector_parts(7, v7_64, v7_64);
+        jit.set_vector_parts(16, v16_64, v16_64);
+
+        let halt = jit.run();
+        assert!(
+            halt.contains(HaltReason::SVC),
+            "expected SVC halt, got {:?}",
+            halt
+        );
+        let x3 = jit.get_register(3);
+        assert_eq!(
+            x3, 0x8000_0000_0000_0000,
+            "strchr position-extract block must yield x3=0x8000000000000000 \
+             so the subsequent rbit/clz/tst/csel returns NULL for ':' not \
+             present in path. Got 0x{:016X}.",
+            x3
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_orn_v3_16b_matches_bitwise_or_not() {
+        let n = (0x00FF_00FF_F0F0_F0F0, 0x1234_5678_9ABC_DEF0);
+        let m = (0x0F0F_0F0F_AAAA_5555, 0xFFFF_0000_5555_AAAA);
+        let code = [
+            0x4EE5_1C63, // orn v3.16b, v3.16b, v5.16b
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(&code, |j| {
+            j.set_vector_parts(3, n.0, n.1);
+            j.set_vector_parts(5, m.0, m.1);
+        });
+        assert_eq!(jit.get_vector_parts(3), (n.0 | !m.0, n.1 | !m.1));
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_orn_v3_8b_zeros_upper_half() {
+        let n = 0x00FF_00FF_F0F0_F0F0;
+        let m = 0x0F0F_0F0F_AAAA_5555;
+        let code = [
+            0x0EE5_1C63, // orn v3.8b, v3.8b, v5.8b
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(&code, |j| {
+            j.set_vector_parts(3, n, u64::MAX);
+            j.set_vector_parts(5, m, u64::MAX);
+        });
+        assert_eq!(jit.get_vector_parts(3), (n | !m, 0));
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_bsl_uses_vd_as_mask_and_selects_vn_else_vm() {
+        let code: &[u32] = &[
+            0x6E671CA3, // bsl v3.16b, v5.16b, v7.16b
+            0xD4000001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        let d_lo = 0x00FF_00FF_F0F0_F0F0;
+        let d_hi = 0xFFFF_0000_3333_CCCC;
+        let n_lo = 0x1111_2222_3333_4444;
+        let n_hi = 0x5555_6666_7777_8888;
+        let m_lo = 0xAAAA_BBBB_CCCC_DDDD;
+        let m_hi = 0xEEEE_FFFF_9999_0000;
+        jit.set_vector_parts(3, d_lo, d_hi);
+        jit.set_vector_parts(5, n_lo, n_hi);
+        jit.set_vector_parts(7, m_lo, m_hi);
+
+        let halt = jit.run();
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(
+            jit.get_vector_parts(3),
+            (m_lo ^ ((m_lo ^ n_lo) & d_lo), m_hi ^ ((m_hi ^ n_hi) & d_hi),)
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_bit_uses_vm_as_true_mask_and_preserves_vd_elsewhere() {
+        let code: &[u32] = &[
+            0x6EA71CA3, // bit v3.16b, v5.16b, v7.16b
+            0xD4000001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        let d_lo = 0x0123_4567_89AB_CDEF;
+        let d_hi = 0xFEDC_BA98_7654_3210;
+        let n_lo = 0xFFFF_0000_FFFF_0000;
+        let n_hi = 0x0000_FFFF_0000_FFFF;
+        let m_lo = 0x0F0F_F0F0_AAAA_5555;
+        let m_hi = 0x3333_CCCC_55AA_AA55;
+        jit.set_vector_parts(3, d_lo, d_hi);
+        jit.set_vector_parts(5, n_lo, n_hi);
+        jit.set_vector_parts(7, m_lo, m_hi);
+
+        let halt = jit.run();
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(
+            jit.get_vector_parts(3),
+            (d_lo ^ ((d_lo ^ n_lo) & m_lo), d_hi ^ ((d_hi ^ n_hi) & m_hi),)
+        );
+    }
+
+    /// Repro for STK std::bad_alloc wedge: `MOVI v31.4s, #0` should zero
+    /// the entire 128-bit V31 register, regardless of any sentinel pattern
+    /// pre-loaded into it. STK's allocator hits this pattern (3+ call
+    /// sites: 0x80062FD4, 0x8005E63C, 0x800336BC) and a downstream `STP qN,
+    /// qN, [mem]` writes the resulting v31. Production STK runs trace the
+    /// 16-byte stores carrying `lo=0xFFFFFFFFFFFFFFFF, hi=0x00FFFFFF00FFFFFF`
+    /// instead of all-zeros — a 24-bit "max" pattern leaking from somewhere
+    /// (or an unrelated v31 carry). This test pre-fills v31 with a
+    /// distinguishable sentinel and asserts MOVI clears all 16 bytes.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_movi_v31_4s_zero_clears_all_16_bytes() {
+        let code: &[u32] = &[
+            0x4F00041F, // movi v31.4s, #0
+            0xD4000001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_vector_parts(31, 0xDEADBEEFCAFEBABE, 0x1234567890ABCDEF);
+        let halt = jit.run();
+        assert!(halt.contains(HaltReason::SVC));
+        let (lo, hi) = jit.get_vector_parts(31);
+        assert_eq!(
+            lo, 0,
+            "MOVI v31.4s,#0 must zero lower 64; got 0x{:016X}",
+            lo
+        );
+        assert_eq!(
+            hi, 0,
+            "MOVI v31.4s,#0 must zero upper 64; got 0x{:016X}",
+            hi
+        );
+    }
+
+    /// Mirrors the EXACT STK PC=0x80062FCC pattern: MOVI v31 + 3 STR xzr
+    /// (5 in real STK, simplified) + 2× STP q31, q31. STK observed wrong
+    /// values lo=0xFFFFFFFFFFFFFFFF, hi=0x00FFFFFF00FFFFFF being written
+    /// to memory instead of the expected zeros. This test pre-fills v31
+    /// with that exact sentinel before MOVI to verify it survives.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_movi_v31_then_strs_then_stp_q31_pattern() {
+        let code: &[u32] = &[
+            0x4F00041F, // movi v31.4s, #0
+            0xD2880000, // movz x0, #0x4000
+            0xD2880801, // movz x1, #0x4040
+            0xF900001F, // str xzr, [x0]
+            0xF900041F, // str xzr, [x0, #8]
+            0xF900081F, // str xzr, [x0, #0x10]
+            0xAD017C1F, // stp q31, q31, [x0, #0x20]
+            0xAD007C3F, // stp q31, q31, [x1]
+            0xD4000001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        // Pre-fill v31 with the EXACT sentinel pattern STK observed.
+        jit.set_vector_parts(31, 0xFFFFFFFFFFFFFFFF, 0x00FFFFFF00FFFFFF);
+        let halt = jit.run();
+        assert!(
+            halt.contains(HaltReason::SVC),
+            "expected SVC, got {:?}",
+            halt
+        );
+        let (lo, hi) = jit.get_vector_parts(31);
+        assert_eq!(
+            lo, 0,
+            "MOVI v31.4s,#0 must zero lower 64 even after subsequent str+stp; \
+             got 0x{:016X}",
+            lo
+        );
+        assert_eq!(
+            hi, 0,
+            "MOVI v31.4s,#0 must zero upper 64 even after subsequent str+stp; \
+             got 0x{:016X}",
+            hi
+        );
+    }
+
+    /// ADDV B0, V0.8B — sums all 8 bytes of V0 (size=00, Q=0) and stores
+    /// the truncated 8-bit result in B0 (low byte of V0). Encoding
+    /// 0x0E31B800 — STK NRO at pc=0x80B473A0 hits this on init; the
+    /// instruction had no translator and fell into the
+    /// interpret-fallback no-op, looping at PrefetchAbort forever.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_addv_b0_v0_8b_sums_8_bytes() {
+        let code: &[u32] = &[
+            0x0E31B800, // addv b0, v0.8b
+            0xD4000001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        // V0.8B = bytes [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        // sum = 0x24 = 36; truncated to 8 bits → 0x24
+        jit.set_vector_parts(0, 0x0807060504030201, 0xFFFFFFFFFFFFFFFF);
+        let halt = jit.run();
+        assert!(
+            halt.contains(HaltReason::SVC),
+            "expected SVC, got {:?}",
+            halt
+        );
+        let (lo, hi) = jit.get_vector_parts(0);
+        assert_eq!(
+            lo & 0xFF,
+            0x24,
+            "ADDV B0, V0.8B should put sum=0x24 in low byte; got 0x{:016X}",
+            lo
+        );
+        assert_eq!(
+            lo & !0xFFu64,
+            0,
+            "ADDV must zero bits 63:8 of Vd; got 0x{:016X}",
+            lo
+        );
+        assert_eq!(hi, 0, "ADDV must zero upper 64 of Vd; got 0x{:016X}", hi);
+    }
+
+    /// UADDLV H0, V0.8B reduces 8 unsigned bytes and stores the long 16-bit
+    /// sum in H0.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_uaddlv_h0_v0_8b_sums_unsigned_bytes_long() {
+        let code: &[u32] = &[
+            0x2E30_3800, // uaddlv h0, v0.8b
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(0, 0x0807_0605_0403_0201, 0xFFFF_FFFF_FFFF_FFFF);
+        });
+        let (lo, hi) = jit.get_vector_parts(0);
+        assert_eq!(
+            lo, 0x24,
+            "UADDLV should write 16-bit sum and clear Vd low D"
+        );
+        assert_eq!(hi, 0, "UADDLV should clear Vd upper D");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_uaddw_v6_8h_v2_8h_v4_8b_widens_and_adds() {
+        let code: &[u32] = &[
+            0x2E24_1046, // uaddw v6.8h, v2.8h, v4.8b
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(2, 0x0067_0066_0065_0064, 0x006B_006A_0069_0068);
+            j.set_vector_parts(4, 0x0807_0605_0403_0201, u64::MAX);
+            j.set_vector_parts(6, u64::MAX, u64::MAX);
+        });
+        assert_eq!(
+            jit.get_vector_parts(6),
+            (0x006B_0069_0067_0065, 0x0073_0071_006F_006D)
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_sqrdmulh_v1_8h_v1_8h_v7_h3_rounds_high_product() {
+        let code: &[u32] = &[
+            0x4F77_D021, // sqrdmulh v1.8h, v1.8h, v7.h[3]
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(1, 0x03E8_03E8_03E8_03E8, 0x03E8_03E8_03E8_03E8);
+            j.set_vector_parts(7, 0x4000_0000_0000_0000, 0);
+        });
+        assert_eq!(
+            jit.get_vector_parts(1),
+            (0x01F4_01F4_01F4_01F4, 0x01F4_01F4_01F4_01F4)
+        );
+    }
+
+    /// SADDLV H0, V0.8B is the signed counterpart of UADDLV.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_saddlv_h0_v0_8b_sums_signed_bytes_long() {
+        let code: &[u32] = &[
+            0x0E30_3800, // saddlv h0, v0.8b
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            // Bytes: [-1, -2, 1, 2, 3, 4, 5, 6] => 18 = 0x0012.
+            j.set_vector_parts(0, 0x0605_0403_0201_FEFF, 0xFFFF_FFFF_FFFF_FFFF);
+        });
+        let (lo, hi) = jit.get_vector_parts(0);
+        assert_eq!(lo, 0x12, "SADDLV should sign-extend bytes before summing");
+        assert_eq!(hi, 0, "SADDLV should clear Vd upper D");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_clz_v0_2s_counts_each_lane_and_zeros_upper_half() {
+        let code: &[u32] = &[
+            0x2EA0_4800, // clz v0.2s, v0.2s
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(0, 0x00F0_0000_0000_0001, u64::MAX);
+        });
+
+        assert_eq!(jit.get_vector_parts(0), (0x0000_0008_0000_001F, 0));
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_shll_and_shll2_zero_extend_selected_half_and_shift_by_element_size() {
+        let shll = run_a64_alu(&[0x2E61_3800, 0xD400_0001], |j| {
+            j.set_vector_parts(0, 0xFFFF_8000_7FFF_0001, u64::MAX);
+        });
+        assert_eq!(
+            shll.get_vector_parts(0),
+            (0x7FFF_0000_0001_0000, 0xFFFF_0000_8000_0000)
+        );
+
+        let shll2 = run_a64_alu(&[0x6E61_3800, 0xD400_0001], |j| {
+            j.set_vector_parts(0, u64::MAX, 0x0005_0004_0003_0002);
+        });
+        assert_eq!(
+            shll2.get_vector_parts(0),
+            (0x0003_0000_0002_0000, 0x0005_0000_0004_0000)
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_sqxtn_v16_8b_v15_8h_saturates_and_sets_qc() {
+        let code: &[u32] = &[
+            0x0E21_49F0, // sqxtn v16.8b, v15.8h
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            // Signed halfwords: [-129, -128, -1, 0, 1, 127, 128, 300].
+            j.set_vector_parts(15, 0x0000_FFFF_FF80_FF7F, 0x012C_0080_007F_0001);
+            j.set_vector_parts(16, u64::MAX, u64::MAX);
+        });
+        let (lo, hi) = jit.get_vector_parts(16);
+        assert_eq!(lo, 0x7F7F_7F01_00FF_8080);
+        assert_eq!(hi, 0, "SQXTN must zero the destination's upper half");
+        assert_ne!(jit.get_fpsr() & (1 << 27), 0, "SQXTN must set FPSR.QC");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_sqxtn_b16_h15_extracts_and_saturates_scalar_halfword() {
+        let code: &[u32] = &[
+            0x5E21_49F0, // sqxtn b16, h15
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(15, 0xABCD_EF01_2345_FF7F, u64::MAX);
+            j.set_vector_parts(16, u64::MAX, u64::MAX);
+        });
+        assert_eq!(jit.get_vector_parts(16), (0x80, 0));
+        assert_ne!(jit.get_fpsr() & (1 << 27), 0, "SQXTN must set FPSR.QC");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_smull2_v19_4s_v18_8h_v0_h2_multiplies_high_half() {
+        let code: &[u32] = &[
+            0x4F60_A253, // smull2 v19.4s, v18.8h, v0.h[2]
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(18, 0, 0x0007_FFFA_0005_FFFC);
+            j.set_vector_parts(0, 0x0000_FFFD_0000_0000, 0);
+            j.set_vector_parts(19, u64::MAX, u64::MAX);
+        });
+        assert_eq!(
+            jit.get_vector_parts(19),
+            (0xFFFF_FFF1_0000_000C, 0xFFFF_FFEB_0000_0012)
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_sqrshrn_v28_8b_v2_8h_rounds_saturates_and_sets_qc() {
+        let code: &[u32] = &[
+            0x0F0E_9C5C, // sqrshrn v28.8b, v2.8h, #2
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            // Signed halfwords: [-1000, -6, -5, -4, 2, 3, 4, 1000].
+            j.set_vector_parts(2, 0xFFFC_FFFB_FFFA_FC18, 0x03E8_0004_0003_0002);
+            j.set_vector_parts(28, u64::MAX, u64::MAX);
+        });
+        assert_eq!(jit.get_vector_parts(28), (0x7F01_0101_FFFF_FF80, 0));
+        assert_ne!(jit.get_fpsr() & (1 << 27), 0, "SQRSHRN must set FPSR.QC");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_ssra_v28_4s_v29_4s_accumulates_signed_shift() {
+        let code: &[u32] = &[
+            0x4F34_17BC, // ssra v28.4s, v29.4s, #12
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(28, 0x0000_0064_0000_0001, 0x2000_0000_1000_0000);
+            j.set_vector_parts(29, 0xFFFE_C000_0001_2000, 0x8000_0000_7FFF_FFFF);
+        });
+        assert_eq!(
+            jit.get_vector_parts(28),
+            (0x0000_0050_0000_0013, 0x1FF8_0000_1007_FFFF)
+        );
+    }
+
+    /// USHL V0.2S, V0.2S, V1.2S shifts left for positive counts and right
+    /// logically for negative counts.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_ushl_v0_2s_variable_logical_shift() {
+        let code: &[u32] = &[
+            0x2EA1_4400, // ushl v0.2s, v0.2s, v1.2s
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(0, 0x8000_0000_0000_0001, 0xFFFF_FFFF_FFFF_FFFF);
+            j.set_vector_parts(1, 0xFFFF_FFFF_0000_0003, 0);
+        });
+        let (lo, hi) = jit.get_vector_parts(0);
+        assert_eq!(lo, 0x4000_0000_0000_0008);
+        assert_eq!(hi, 0);
+    }
+
+    /// SMIN V1.2S, V1.2S, V3.2S computes signed lane-wise minima.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_smin_v1_2s_signed_minimum() {
+        let code: &[u32] = &[
+            0x0EA3_6C21, // smin v1.2s, v1.2s, v3.2s
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(1, 0xFFFF_FFF6_0000_0005, 0xFFFF_FFFF_FFFF_FFFF);
+            j.set_vector_parts(3, 0x0000_0014_FFFF_FFFE, 0);
+        });
+        let (lo, hi) = jit.get_vector_parts(1);
+        assert_eq!(lo, 0xFFFF_FFF6_FFFF_FFFE);
+        assert_eq!(hi, 0);
+    }
+
+    /// ADDV H0, V0.4H — sums 4 halfwords (size=01, Q=0). Truncates to 16
+    /// bits in Vd. Tests the size=01 path of the ADDV translator.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_addv_h0_v0_4h_sums_4_halves() {
+        let code: &[u32] = &[
+            0x0E71B800, // addv h0, v0.4h
+            0xD4000001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        // V0.4H = halfs [0x1234, 0x5678, 0x9ABC, 0xDEF0]
+        // sum_u32 = 0x1234 + 0x5678 + 0x9ABC + 0xDEF0 = 0x1E258;
+        // truncated to 16 bits → 0xE258.
+        jit.set_vector_parts(0, 0xDEF0_9ABC_5678_1234, 0xCAFEBABE_DEADBEEF);
+        let halt = jit.run();
+        assert!(halt.contains(HaltReason::SVC));
+        let (lo, hi) = jit.get_vector_parts(0);
+        assert_eq!(
+            lo & 0xFFFF,
+            0xE258,
+            "ADDV H0, V0.4H sum & 0xFFFF should be 0xE258; got 0x{:016X}",
+            lo
+        );
+        assert_eq!(
+            lo & !0xFFFFu64,
+            0,
+            "ADDV must zero bits 63:16 of Vd; got 0x{:016X}",
+            lo
+        );
+        assert_eq!(hi, 0, "ADDV must zero upper 64 of Vd; got 0x{:016X}", hi);
+    }
+
+    /// More aggressive repro: MOVI v31, then a memory write whose host_call
+    /// path spills caller-save XMMs, then verify v31 survives the spill.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_movi_v31_survives_host_call_spill() {
+        // movi v31.4s, #0
+        // mov x0, #0x4000      ; some unmapped addr → write goes to callback
+        // str xzr, [x0]        ; 8-byte zero write (forces host_call/spill)
+        // svc #0
+        let code: &[u32] = &[
+            0x4F00041F, // movi v31.4s, #0
+            0xD2880000, // movz x0, #0x4000
+            0xF900001F, // str xzr, [x0]
+            0xD4000001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        // Pre-fill v31 with a distinguishable sentinel that is NOT 0.
+        jit.set_vector_parts(31, 0xDEADBEEFCAFEBABE, 0x1234567890ABCDEF);
+        let halt = jit.run();
+        assert!(halt.contains(HaltReason::SVC));
+        let (lo, hi) = jit.get_vector_parts(31);
+        assert_eq!(
+            lo, 0,
+            "MOVI v31.4s,#0 must zero lower 64 bits; got 0x{:016X}",
+            lo
+        );
+        assert_eq!(
+            hi, 0,
+            "MOVI v31.4s,#0 must zero upper 64 bits; got 0x{:016X}",
+            hi
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_uabdl_v5_8h_v4_8b_v7_8b_widens_unsigned_difference() {
+        let code: &[u32] = &[
+            0x2E27_7085, // uabdl v5.8h, v4.8b, v7.8b
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(4, 0x8032_C801_64FF_0A00, 0);
+            j.set_vector_parts(7, 0x8046_64FF_9600_0305, 0);
+            j.set_vector_parts(5, u64::MAX, u64::MAX);
+        });
+        assert_eq!(
+            jit.get_vector_parts(5),
+            (0x0032_00FF_0007_0005, 0x0000_0014_0064_00FE)
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_sabdl_v5_8h_v4_8b_v7_8b_uses_signed_difference() {
+        let code: &[u32] = &[
+            0x0E27_7085, // sabdl v5.8h, v4.8b, v7.8b
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(4, 0x0000_0000_00FF_7F80, 0);
+            j.set_vector_parts(7, 0x0000_0000_FF01_807F, 0);
+            j.set_vector_parts(5, u64::MAX, u64::MAX);
+        });
+        let (lo, hi) = jit.get_vector_parts(5);
+        assert_eq!(lo, 0x0001_0002_00FF_00FF);
+        assert_eq!(hi, 0);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_uabd_v28_8h_v28_8h_v6_8h_uses_unsigned_difference() {
+        let code: &[u32] = &[
+            0x6E66_779C, // uabd v28.8h, v28.8h, v6.8h
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(28, 0xFFFF_0064_0001_0000, 0x1234_00C8_0032_8000);
+            j.set_vector_parts(6, 0x0000_0014_FFFF_0005, 0x4321_0032_0064_7FFF);
+        });
+        assert_eq!(
+            jit.get_vector_parts(28),
+            (0xFFFF_0050_FFFE_0005, 0x30ED_0096_0032_0001)
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_saba_v28_8h_v28_8h_v6_8h_accumulates_signed_difference() {
+        let code: &[u32] = &[
+            0x4E66_7F9C, // saba v28.8h, v28.8h, v6.8h
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            // V28 is both the initial accumulator and the first operand.
+            j.set_vector_parts(28, 0x000A_FFFF_007F_FF80, 0xFFFE_0003_8000_7FFF);
+            j.set_vector_parts(6, 0xFFEC_0001_FF80_007F, 0x0002_FFFD_7FFF_8000);
+        });
+        assert_eq!(
+            jit.get_vector_parts(28),
+            (0x0028_0001_017E_007F, 0x0002_0009_7FFF_7FFE)
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_uhadd_and_urhadd_v8b_distinguish_truncation_from_rounding() {
+        let code: &[u32] = &[
+            0x2E34_0400, // uhadd v0.8b, v0.8b, v20.8b
+            0x2E34_1441, // urhadd v1.8b, v2.8b, v20.8b
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            let operand = 0xFFFE_C864_0302_0100;
+            j.set_vector_parts(0, operand, u64::MAX);
+            j.set_vector_parts(2, operand, u64::MAX);
+            j.set_vector_parts(20, 0xFFFF_64C8_0403_0200, u64::MAX);
+        });
+        assert_eq!(jit.get_vector_parts(0), (0xFFFE_9696_0302_0100, 0));
+        assert_eq!(jit.get_vector_parts(1), (0xFFFF_9696_0403_0200, 0));
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_srhadd_and_urhadd_all_element_sizes() {
+        fn vector_pair(bytes: [u8; 16]) -> (u64, u64) {
+            (
+                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+            )
+        }
+
+        let a = [
+            0x80, 0x7f, 0xff, 0x00, 0x01, 0xfe, 0x40, 0xc0, 0x34, 0x12, 0x78, 0x56, 0xef, 0xcd,
+            0xab, 0x89,
+        ];
+        let b = [
+            0x7f, 0x80, 0x01, 0xff, 0xff, 0x02, 0xc0, 0x40, 0xcc, 0xed, 0x88, 0xa9, 0x11, 0x32,
+            0x55, 0x76,
+        ];
+
+        let mut signed8 = [0u8; 16];
+        let mut unsigned8 = [0u8; 16];
+        for lane in 0..16 {
+            signed8[lane] =
+                (((a[lane] as i8 as i16) + (b[lane] as i8 as i16) + 1) >> 1) as i8 as u8;
+            unsigned8[lane] = ((a[lane] as u16 + b[lane] as u16 + 1) >> 1) as u8;
+        }
+
+        let mut signed16 = [0u8; 16];
+        let mut unsigned16 = [0u8; 16];
+        for lane in 0..8 {
+            let offset = lane * 2;
+            let lhs_signed = i16::from_le_bytes(a[offset..offset + 2].try_into().unwrap());
+            let rhs_signed = i16::from_le_bytes(b[offset..offset + 2].try_into().unwrap());
+            let lhs_unsigned = u16::from_le_bytes(a[offset..offset + 2].try_into().unwrap());
+            let rhs_unsigned = u16::from_le_bytes(b[offset..offset + 2].try_into().unwrap());
+            signed16[offset..offset + 2].copy_from_slice(
+                &(((lhs_signed as i32 + rhs_signed as i32 + 1) >> 1) as i16).to_le_bytes(),
+            );
+            unsigned16[offset..offset + 2].copy_from_slice(
+                &(((lhs_unsigned as u32 + rhs_unsigned as u32 + 1) >> 1) as u16).to_le_bytes(),
+            );
+        }
+
+        let mut signed32 = [0u8; 16];
+        let mut unsigned32 = [0u8; 16];
+        for lane in 0..4 {
+            let offset = lane * 4;
+            let lhs_signed = i32::from_le_bytes(a[offset..offset + 4].try_into().unwrap());
+            let rhs_signed = i32::from_le_bytes(b[offset..offset + 4].try_into().unwrap());
+            let lhs_unsigned = u32::from_le_bytes(a[offset..offset + 4].try_into().unwrap());
+            let rhs_unsigned = u32::from_le_bytes(b[offset..offset + 4].try_into().unwrap());
+            signed32[offset..offset + 4].copy_from_slice(
+                &(((lhs_signed as i64 + rhs_signed as i64 + 1) >> 1) as i32).to_le_bytes(),
+            );
+            unsigned32[offset..offset + 4].copy_from_slice(
+                &(((lhs_unsigned as u64 + rhs_unsigned as u64 + 1) >> 1) as u32).to_le_bytes(),
+            );
+        }
+
+        let code: &[u32] = &[
+            0x4E35_1680, // srhadd v0.16b, v20.16b, v21.16b
+            0x4E75_1681, // srhadd v1.8h, v20.8h, v21.8h
+            0x4EB5_1682, // srhadd v2.4s, v20.4s, v21.4s
+            0x6E35_1683, // urhadd v3.16b, v20.16b, v21.16b
+            0x6E75_1684, // urhadd v4.8h, v20.8h, v21.8h
+            0x6EB5_1685, // urhadd v5.4s, v20.4s, v21.4s
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            let (a_low, a_high) = vector_pair(a);
+            let (b_low, b_high) = vector_pair(b);
+            j.set_vector_parts(20, a_low, a_high);
+            j.set_vector_parts(21, b_low, b_high);
+        });
+
+        assert_eq!(jit.get_vector_parts(0), vector_pair(signed8));
+        assert_eq!(jit.get_vector_parts(1), vector_pair(signed16));
+        assert_eq!(jit.get_vector_parts(2), vector_pair(signed32));
+        assert_eq!(jit.get_vector_parts(3), vector_pair(unsigned8));
+        assert_eq!(jit.get_vector_parts(4), vector_pair(unsigned16));
+        assert_eq!(jit.get_vector_parts(5), vector_pair(unsigned32));
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_addp_full_and_lower_all_element_sizes() {
+        fn vector_pair(bytes: [u8; 16]) -> (u64, u64) {
+            (
+                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+            )
+        }
+
+        fn paired_add(a: [u8; 16], b: [u8; 16], element_bytes: usize, lower: bool) -> [u8; 16] {
+            let mut result = [0u8; 16];
+            let source_bytes = if lower { 8 } else { 16 };
+            let pairs_per_source = source_bytes / (element_bytes * 2);
+            for (source_index, source) in [a, b].into_iter().enumerate() {
+                for pair in 0..pairs_per_source {
+                    let input_offset = pair * element_bytes * 2;
+                    let output_offset = (source_index * pairs_per_source + pair) * element_bytes;
+                    let lhs = u64::from_le_bytes({
+                        let mut bytes = [0u8; 8];
+                        bytes[..element_bytes]
+                            .copy_from_slice(&source[input_offset..input_offset + element_bytes]);
+                        bytes
+                    });
+                    let rhs = u64::from_le_bytes({
+                        let mut bytes = [0u8; 8];
+                        bytes[..element_bytes].copy_from_slice(
+                            &source[input_offset + element_bytes..input_offset + element_bytes * 2],
+                        );
+                        bytes
+                    });
+                    let mask = if element_bytes == 8 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (element_bytes * 8)) - 1
+                    };
+                    result[output_offset..output_offset + element_bytes].copy_from_slice(
+                        &(lhs.wrapping_add(rhs) & mask).to_le_bytes()[..element_bytes],
+                    );
+                }
+            }
+            result
+        }
+
+        let a = [
+            0xff, 0x02, 0x7f, 0x81, 0x34, 0x12, 0xcc, 0xed, 0x78, 0x56, 0x88, 0xa9, 0xef, 0xcd,
+            0x11, 0x32,
+        ];
+        let b = [
+            0x80, 0x80, 0x01, 0xfe, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x40, 0xc0,
+            0xc0, 0x40,
+        ];
+        let code: &[u32] = &[
+            0x4E35_BE80, // addp v0.16b, v20.16b, v21.16b
+            0x4E75_BE81, // addp v1.8h, v20.8h, v21.8h
+            0x4EB5_BE82, // addp v2.4s, v20.4s, v21.4s
+            0x4EF5_BE83, // addp v3.2d, v20.2d, v21.2d
+            0x0E35_BE84, // addp v4.8b, v20.8b, v21.8b
+            0x0E75_BE85, // addp v5.4h, v20.4h, v21.4h
+            0x0EB5_BE86, // addp v6.2s, v20.2s, v21.2s
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            let (a_low, a_high) = vector_pair(a);
+            let (b_low, b_high) = vector_pair(b);
+            j.set_vector_parts(20, a_low, a_high);
+            j.set_vector_parts(21, b_low, b_high);
+        });
+
+        assert_eq!(
+            jit.get_vector_parts(0),
+            vector_pair(paired_add(a, b, 1, false))
+        );
+        assert_eq!(
+            jit.get_vector_parts(1),
+            vector_pair(paired_add(a, b, 2, false))
+        );
+        assert_eq!(
+            jit.get_vector_parts(2),
+            vector_pair(paired_add(a, b, 4, false))
+        );
+        assert_eq!(
+            jit.get_vector_parts(3),
+            vector_pair(paired_add(a, b, 8, false))
+        );
+        assert_eq!(
+            jit.get_vector_parts(4),
+            vector_pair(paired_add(a, b, 1, true))
+        );
+        assert_eq!(
+            jit.get_vector_parts(5),
+            vector_pair(paired_add(a, b, 2, true))
+        );
+        assert_eq!(
+            jit.get_vector_parts(6),
+            vector_pair(paired_add(a, b, 4, true))
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_saddlp_and_uaddlp_all_element_sizes() {
+        fn vector_pair(bytes: [u8; 16]) -> (u64, u64) {
+            (
+                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+            )
+        }
+
+        fn paired_add_widen(source: [u8; 16], element_bytes: usize, signed: bool) -> [u8; 16] {
+            let mut result = [0u8; 16];
+            let output_bytes = element_bytes * 2;
+            for pair in 0..16 / output_bytes {
+                let input_offset = pair * output_bytes;
+                let mut lhs_bytes = [0u8; 8];
+                let mut rhs_bytes = [0u8; 8];
+                lhs_bytes[..element_bytes]
+                    .copy_from_slice(&source[input_offset..input_offset + element_bytes]);
+                rhs_bytes[..element_bytes].copy_from_slice(
+                    &source[input_offset + element_bytes..input_offset + output_bytes],
+                );
+                let output_offset = pair * output_bytes;
+                if signed {
+                    let shift = 64 - element_bytes * 8;
+                    let lhs = ((u64::from_le_bytes(lhs_bytes) << shift) as i64) >> shift;
+                    let rhs = ((u64::from_le_bytes(rhs_bytes) << shift) as i64) >> shift;
+                    result[output_offset..output_offset + output_bytes]
+                        .copy_from_slice(&lhs.wrapping_add(rhs).to_le_bytes()[..output_bytes]);
+                } else {
+                    let lhs = u64::from_le_bytes(lhs_bytes);
+                    let rhs = u64::from_le_bytes(rhs_bytes);
+                    result[output_offset..output_offset + output_bytes]
+                        .copy_from_slice(&lhs.wrapping_add(rhs).to_le_bytes()[..output_bytes]);
+                }
+            }
+            result
+        }
+
+        let source = [
+            0x80, 0x7f, 0xff, 0x02, 0x34, 0x12, 0xcc, 0xed, 0x78, 0x56, 0x88, 0xa9, 0xef, 0xcd,
+            0x11, 0x32,
+        ];
+        let code: &[u32] = &[
+            0x4E20_2A80, // saddlp v0.8h, v20.16b
+            0x4E60_2A81, // saddlp v1.4s, v20.8h
+            0x4EA0_2A82, // saddlp v2.2d, v20.4s
+            0x6E20_2A83, // uaddlp v3.8h, v20.16b
+            0x6E60_2A84, // uaddlp v4.4s, v20.8h
+            0x6EA0_2A85, // uaddlp v5.2d, v20.4s
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            let (low, high) = vector_pair(source);
+            j.set_vector_parts(20, low, high);
+        });
+
+        assert_eq!(
+            jit.get_vector_parts(0),
+            vector_pair(paired_add_widen(source, 1, true))
+        );
+        assert_eq!(
+            jit.get_vector_parts(1),
+            vector_pair(paired_add_widen(source, 2, true))
+        );
+        assert_eq!(
+            jit.get_vector_parts(2),
+            vector_pair(paired_add_widen(source, 4, true))
+        );
+        assert_eq!(
+            jit.get_vector_parts(3),
+            vector_pair(paired_add_widen(source, 1, false))
+        );
+        assert_eq!(
+            jit.get_vector_parts(4),
+            vector_pair(paired_add_widen(source, 2, false))
+        );
+        assert_eq!(
+            jit.get_vector_parts(5),
+            vector_pair(paired_add_widen(source, 4, false))
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_sqadd_v1_8h_saturates_and_sets_qc() {
+        let code: &[u32] = &[
+            0x4E61_0CE1, // sqadd v1.8h, v7.8h, v1.8h
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(7, 0x7530_9C40_0002_FFFF, 0x0001_0001_0001_0001);
+            j.set_vector_parts(1, 0x2710_D8F0_7FFE_8000, 0x0002_0002_0002_0002);
+        });
+        assert_eq!(
+            jit.get_vector_parts(1),
+            (0x7FFF_8000_7FFF_8000, 0x0003_0003_0003_0003)
+        );
+        assert_ne!(jit.get_fpsr() & (1 << 27), 0, "SQADD must set FPSR.QC");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_sqshlu_v0_4s_applies_immediate_to_every_lane() {
+        let code: &[u32] = &[
+            0x6F23_6420, // sqshlu v0.4s, v1.4s, #3
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            // Signed words: [1, 2, 0x20000000, -1].
+            j.set_vector_parts(1, 0x0000_0002_0000_0001, 0xFFFF_FFFF_2000_0000);
+        });
+
+        assert_eq!(
+            jit.get_vector_parts(0),
+            (0x0000_0010_0000_0008, 0x0000_0000_FFFF_FFFF)
+        );
+        assert_ne!(jit.get_fpsr() & (1 << 27), 0, "SQSHLU must set FPSR.QC");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_frintn_v30_4s_rounds_to_nearest_tie_even() {
+        let code: &[u32] = &[
+            0x4E21_8BDE, // frintn v30.4s, v30.4s
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(30, 0x3FC0_0000_3FB3_3333, 0xBFC0_0000_4020_0000);
+        });
+        assert_eq!(
+            jit.get_vector_parts(30),
+            (0x4000_0000_3F80_0000, 0xC000_0000_4000_0000)
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn run_native_a64_simd_instruction(
+        instruction: u32,
+        mut vectors: [[u64; 2]; 32],
+    ) -> [[u64; 2]; 32] {
+        use crate::backend::arm64::block_of_code::BlockOfCode;
+        use crate::backend::arm64::inst;
+
+        let mut code = BlockOfCode::with_size(4096).expect("native SIMD oracle code cache");
+        code.write_u32(inst::sub_sp_imm(128)).unwrap();
+        for register in 8..16 {
+            code.write_u32(inst::str_q_unsigned_sp(
+                register,
+                (register as u32 - 8) * 16,
+            ))
+            .unwrap();
+        }
+        for register in 0..32 {
+            code.write_u32(inst::ldr_q_unsigned(register, 0, register as u32 * 16))
+                .unwrap();
+        }
+        code.write_u32(instruction).unwrap();
+        for register in 0..32 {
+            code.write_u32(inst::str_q_unsigned(register, 0, register as u32 * 16))
+                .unwrap();
+        }
+        for register in 8..16 {
+            code.write_u32(inst::ldr_q_unsigned_sp(
+                register,
+                (register as u32 - 8) * 16,
+            ))
+            .unwrap();
+        }
+        code.write_u32(inst::add_sp_imm(128)).unwrap();
+        code.write_u32(inst::ret_lr()).unwrap();
+        code.seal();
+
+        let function: unsafe extern "C" fn(*mut [[u64; 2]; 32]) =
+            unsafe { std::mem::transmute(code.code_base_ptr()) };
+        unsafe { function(&mut vectors) };
+        vectors
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_simd_translation_matches_native_aarch64_results() {
+        let cases = [
+            (0x0E21_49F0, 16, 0x7F80_7F7F_807F_8080, 0),
+            (
+                0x4F60_A253,
+                19,
+                0xF94D_A970_0D33_E330,
+                0x0A3D_6AE8_0526_B338,
+            ),
+            (
+                0x4F70_2913,
+                19,
+                0xB639_9859_A954_3C58,
+                0x96AE_2EB7_189B_E264,
+            ),
+            (0x4F57_6283, 3, 0x0235_EF05_B8F2_3270, 0x6A6E_7585_632C_C344),
+            (0x0F0E_9C5C, 28, 0x7F7F_7F7F_8080_8080, 0),
+            (
+                0x4F0E_9CDC,
+                28,
+                0xE787_C790_8A48_7D70,
+                0x7F7F_7F7F_8080_8080,
+            ),
+            (0x0F15_8E42, 2, 0xDEDB_F894_F9AC_8145, 0),
+            (0x4F15_8E02, 2, 0xBEBC_C936_D5DD_C5C0, 0xB31E_2458_1C6F_AB87),
+            (0x2E27_00E6, 6, 0x018C_01DC_01EC_0110, 0x01EC_01E6_0124_00DA),
+            (0x2E27_7085, 5, 0x000E_00BB_0005_0078, 0x00D4_0095_0058_0045),
+            (
+                0x6E66_779C,
+                28,
+                0x2E27_27B6_3D31_7F30,
+                0x0F6B_3042_3C62_4688,
+            ),
+            (0x2E34_0400, 0, 0x6B60_C74A_C487_75A0, 0),
+            (0x2E24_1046, 6, 0xBF90_C969_D6CE_C5D0, 0x2008_7150_51FE_42FC),
+            (0x2E21_2B9C, 28, 0xFFFF_FF00_0000_00FF, 0),
+            (0x4F77_D021, 1, 0xF729_03C8_02A7_0324, 0x035D_FA77_F9F4_F9B5),
+            (0x0EA0_0800, 0, 0xDAEF_D9B0_3B92_DC1C, 0),
+        ];
+
+        for (word, destination, expected_lo, expected_hi) in cases {
+            let code = [word, 0xD400_0001];
+            let jit = run_a64_alu(&code, |jit| {
+                for index in 0..32 {
+                    let lo_index = 2 * index;
+                    let hi_index = lo_index + 1;
+                    let pattern = |i: usize| {
+                        0x9E37_79B9_7F4A_7C15u64.wrapping_mul((i + 1) as u64)
+                            ^ (0xA5A5_A5A5_A5A5_A5A5u64
+                                .wrapping_add((i as u64).wrapping_mul(0x0101_0101_0101_0101)))
+                    };
+                    jit.set_vector_parts(index, pattern(lo_index), pattern(hi_index));
+                }
+            });
+            assert_eq!(
+                jit.get_vector_parts(destination),
+                (expected_lo, expected_hi),
+                "native AArch64 mismatch for instruction 0x{word:08X}"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_simd_translation_preserves_all_native_register_results() {
+        let instructions = [
+            0x0E21_49F0,
+            0x4F60_A253,
+            0x4F70_2913,
+            0x4F57_6283,
+            0x0F0E_9C5C,
+            0x4F0E_9CDC,
+            0x0F15_8E42,
+            0x4F15_8E02,
+            0x2E27_00E6,
+            0x2E27_7085,
+            0x6E66_779C,
+            0x2E34_0400,
+            0x2E24_1046,
+            0x2E21_2B9C,
+            0x4F77_D021,
+            0x0EA0_0800,
+        ];
+        let initial = std::array::from_fn(|index| {
+            let pattern = |lane: usize| {
+                0x9E37_79B9_7F4A_7C15u64.wrapping_mul((lane + 1) as u64)
+                    ^ (0xA5A5_A5A5_A5A5_A5A5u64
+                        .wrapping_add((lane as u64).wrapping_mul(0x0101_0101_0101_0101)))
+            };
+            [pattern(index * 2), pattern(index * 2 + 1)]
+        });
+
+        for instruction in instructions {
+            let native = run_native_a64_simd_instruction(instruction, initial);
+            let code = [instruction, 0xD400_0001];
+            let jit = run_a64_alu(&code, |jit| {
+                for (index, [lo, hi]) in initial.into_iter().enumerate() {
+                    jit.set_vector_parts(index, lo, hi);
+                }
+            });
+            let translated = std::array::from_fn(|index| {
+                let (lo, hi) = jit.get_vector_parts(index);
+                [lo, hi]
+            });
+            assert_eq!(
+                translated, native,
+                "translated register state differs after instruction 0x{instruction:08X}"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_ld4_2s_reads_from_rn_and_deinterleaves_lanes() {
+        const NOP: u32 = 0xD503_201F;
+        let code = [
+            0x0C40_0830, // ld4 {v16.2s-v19.2s}, [x1]
+            NOP,
+            NOP,
+            NOP,
+            NOP,
+            NOP,
+            NOP,
+            NOP,
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu_with_optimizations(
+            &code,
+            OptimizationFlag::ALL_SAFE_OPTIMIZATIONS,
+            |jit| jit.set_register(1, 0x1000),
+        );
+
+        assert_eq!(
+            jit.get_vector_parts(16),
+            (((NOP as u64) << 32) | code[0] as u64, 0)
+        );
+        assert_eq!(
+            jit.get_vector_parts(17),
+            (((NOP as u64) << 32) | NOP as u64, 0)
+        );
+        assert_eq!(
+            jit.get_vector_parts(18),
+            (((NOP as u64) << 32) | NOP as u64, 0)
+        );
+        assert_eq!(
+            jit.get_vector_parts(19),
+            (((NOP as u64) << 32) | NOP as u64, 0)
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_indirect_tail_call_preserves_ld4_address_in_x1() {
+        const NOP: u32 = 0xD503_201F;
+        let code = [
+            0xA9BC_7BFD, // stp x29, x30, [sp, #-0x40]!
+            0x9100_03FD, // mov x29, sp
+            0xA901_53F3, // stp x19, x20, [sp, #0x10]
+            0xA902_5BF5, // stp x21, x22, [sp, #0x20]
+            0xAA01_03F6, // mov x22, x1
+            0xAA02_03F5, // mov x21, x2
+            0xAA00_03F4, // mov x20, x0
+            0xAA15_03E1, // mov x1, x21
+            0xA941_53F3, // ldp x19, x20, [sp, #0x10]
+            0xAA16_03E0, // mov x0, x22
+            0xA942_5BF5, // ldp x21, x22, [sp, #0x20]
+            0xAA03_03F0, // mov x16, x3
+            0xA8C4_7BFD, // ldp x29, x30, [sp], #0x40
+            0xD61F_0200, // br x16
+            NOP,
+            NOP,
+            0x0C40_0830, // ld4 {v16.2s-v19.2s}, [x1]
+            NOP,
+            NOP,
+            NOP,
+            NOP,
+            NOP,
+            NOP,
+            NOP,
+            0xD400_0001, // svc #0
+        ];
+        let mut jit = run_a64_alu_with_optimizations(
+            &code,
+            OptimizationFlag::ALL_SAFE_OPTIMIZATIONS,
+            |jit| {
+                jit.set_sp(0x9000);
+                jit.set_register(1, 0x2000);
+                jit.set_register(2, 0x1040);
+                jit.set_register(3, 0x1040);
+            },
+        );
+        run_a64_until_svc(&mut jit);
+
+        assert_eq!(
+            jit.get_vector_parts(16),
+            (((NOP as u64) << 32) | code[16] as u64, 0)
+        );
+        assert_eq!(
+            jit.get_vector_parts(17),
+            (((NOP as u64) << 32) | NOP as u64, 0)
+        );
+        assert_eq!(
+            jit.get_vector_parts(18),
+            (((NOP as u64) << 32) | NOP as u64, 0)
+        );
+        assert_eq!(
+            jit.get_vector_parts(19),
+            (((NOP as u64) << 32) | NOP as u64, 0)
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_direct_call_preserves_x4_argument_between_blocks() {
+        let code = [
+            0xAA13_03E4, // mov x4, x19
+            0x9400_0003, // bl 0x1010
+            0xD503_201F, // nop
+            0xD503_201F, // nop
+            0xAA04_03E0, // mov x0, x4
+            0xD400_0001, // svc #0
+        ];
+        let mut jit = run_a64_alu_with_optimizations(
+            &code,
+            OptimizationFlag::ALL_SAFE_OPTIMIZATIONS,
+            |jit| jit.set_register(19, 0x2112_3456_78),
+        );
+        run_a64_until_svc(&mut jit);
+
+        assert_eq!(jit.get_register(0), 0x2112_3456_78);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_direct_call_preserves_adjacent_stack_and_immediate_arguments() {
+        let code = [
+            0x7949_A660, // ldrh w0, [x19, #0x4d2]
+            0x377F_F780, // tbnz w0, #15, 0x1000
+            0x3720_0180, // tbnz w0, #4, 0x1038
+            0x321C_0004, // orr w4, w0, #0x10
+            0x9112_2261, // add x1, x19, #0x488
+            0x5280_0023, // mov w3, #1
+            0x9101_03E2, // add x2, sp, #0x40
+            0xAA13_03E0, // mov x0, x19
+            0x7909_A664, // strh w4, [x19, #0x4d2]
+            0x9400_0003, // bl 0x1030
+            0xD503_201F, // nop
+            0xD503_201F, // nop
+            0xD400_0001, // svc #0
+            0xD400_0001, // svc #0 (target of the second TBNZ, not taken here)
+            0xD400_0001, // svc #0 (target of the second TBNZ)
+        ];
+        let mut jit = run_a64_alu_with_optimizations(
+            &code,
+            OptimizationFlag::ALL_SAFE_OPTIMIZATIONS,
+            |jit| {
+                jit.set_sp(0x9000);
+                jit.set_register(19, 0x2000);
+            },
+        );
+        run_a64_until_svc(&mut jit);
+
+        assert_eq!(jit.get_register(0), 0x2000);
+        assert_eq!(jit.get_register(1), 0x2488);
+        assert_eq!(jit.get_register(2), 0x9040);
+        assert_eq!(jit.get_register(3), 1);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_adrp_materializes_guest_page_at_high_pc() {
+        const PC: u64 = 0x80e6_59b8;
+        let code = [
+            0xB000_30A1, // adrp x1, 0x8147a000
+            0xD400_0001, // svc #0
+        ];
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(PC, &code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(PC);
+        run_a64_until_svc(&mut jit);
+
+        assert_eq!(jit.get_register(1), 0x8147_a000);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_a64_adrp_address_is_preserved_for_memory_callback() {
+        const PC: u64 = 0x80e6_59b8;
+        let code = [
+            0xB000_30A1, // adrp x1, 0x8147a000
+            0xF943_D021, // ldr x1, [x1, #0x7a0]
+            0xD400_0001, // svc #0
+        ];
+        let read_address = Arc::new(AtomicU64::new(u64::MAX));
+        let mut config = A64UserConfig::new(Box::new(
+            MockCallbacks::new(PC, &code).with_memory_read_address_sink(Arc::clone(&read_address)),
+        ));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(PC);
+        run_a64_until_svc(&mut jit);
+
+        assert_eq!(read_address.load(Ordering::Relaxed), 0x8147_a7a0);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_frintx_v22_2d_uses_fpcr_and_sets_inexact() {
+        let code: &[u32] = &[
+            0x6E61_9AF6, // frintx v22.2d, v23.2d
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(23, 1.25f64.to_bits(), 2.0f64.to_bits());
+        });
+        assert_eq!(
+            jit.get_vector_parts(22),
+            (1.0f64.to_bits(), 2.0f64.to_bits())
+        );
+        assert_ne!(jit.get_fpsr() & (1 << 4), 0, "FRINTX must set FPSR.IXC");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_fsqrt_v0_4s_computes_each_lane() {
+        let code: &[u32] = &[
+            0x6EA1_F820, // fsqrt v0.4s, v1.4s
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(
+                1,
+                (4.0f32.to_bits() as u64) << 32 | 1.0f32.to_bits() as u64,
+                (16.0f32.to_bits() as u64) << 32 | 9.0f32.to_bits() as u64,
+            );
+        });
+        assert_eq!(
+            jit.get_vector_parts(0),
+            (
+                (2.0f32.to_bits() as u64) << 32 | 1.0f32.to_bits() as u64,
+                (4.0f32.to_bits() as u64) << 32 | 3.0f32.to_bits() as u64,
+            )
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_scalar_frint_fallbacks_count_input_once_and_update_fpsr() {
+        let code: &[u32] = &[
+            0x1E27_4000, // frintx s0, s0
+            0x1E26_4021, // frinta s1, s1
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(0, 1.25f32.to_bits() as u64, u64::MAX);
+            j.set_vector_parts(1, 2.5f32.to_bits() as u64, u64::MAX);
+        });
+        assert_eq!(jit.get_vector_parts(0), (1.0f32.to_bits() as u64, 0));
+        assert_eq!(jit.get_vector_parts(1), (3.0f32.to_bits() as u64, 0));
+        assert_ne!(jit.get_fpsr() & (1 << 4), 0, "FRINTX must set FPSR.IXC");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_scalar_frintx_d_followed_by_fcvtzs_w_preserves_integer() {
+        let code: &[u32] = &[
+            0x1E67_4000, // frintx d0, d0
+            0x1E78_0013, // fcvtzs w19, d0
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(0, 7.0f64.to_bits(), u64::MAX);
+        });
+        assert_eq!(jit.get_register(19), 7);
+        assert_eq!(jit.get_vector_parts(0), (7.0f64.to_bits(), 0));
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_unsigned_fp_to_fixed_fallbacks_count_input_once() {
+        let code: &[u32] = &[
+            0x1E59_FC00, // fcvtzu w0, d0, #1
+            0x9E19_FC21, // fcvtzu x1, s1, #1
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(0, 1.5f64.to_bits(), u64::MAX);
+            j.set_vector_parts(1, 2.25f32.to_bits() as u64, u64::MAX);
+        });
+        assert_eq!(jit.get_register(0), 3);
+        assert_eq!(jit.get_register(1), 4);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_fmov_fmul_fmadd_fmla_sequence_preserves_lanes() {
+        let code: &[u32] = &[
+            0x0F03_F41C, // fmov v28.2s, #0.5
+            0x2E3C_DFBD, // fmul v29.2s, v29.2s, v28.2s
+            0x1F1C_7BFE, // fmadd s30, s31, s28, s30
+            0x0E3C_CC1D, // fmla v29.2s, v0.2s, v28.2s
+            0xD400_0001, // svc #0
+        ];
+        let pack_2s =
+            |lane0: f32, lane1: f32| (lane1.to_bits() as u64) << 32 | lane0.to_bits() as u64;
+        let jit = run_a64_alu(code, |j| {
+            j.set_vector_parts(0, pack_2s(6.0, 8.0), u64::MAX);
+            j.set_vector_parts(29, pack_2s(2.0, 4.0), u64::MAX);
+            j.set_vector_parts(30, 10.0f32.to_bits() as u64, u64::MAX);
+            j.set_vector_parts(31, 12.0f32.to_bits() as u64, u64::MAX);
+        });
+
+        assert_eq!(jit.get_vector_parts(28), (pack_2s(0.5, 0.5), 0));
+        assert_eq!(jit.get_vector_parts(29), (pack_2s(4.0, 6.0), 0));
+        assert_eq!(jit.get_vector_parts(30), (16.0f32.to_bits() as u64, 0));
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_rgb565_conversion_keeps_primary_channels_separate() {
+        let code: &[u32] = &[
+            0x52A8_4F80, // mov w0, #0x427c0000
+            0x1E2C_101F, // fmov s31, #0.5
+            0x1E27_F01D, // fmov s29, #31.0
+            0x5280_07E4, // mov w4, #63
+            0x5280_03E3, // mov w3, #31
+            0x1E27_001E, // fmov s30, w0
+            0x1F1D_7C42, // fmadd s2, s2, s29, s31
+            0x1F1D_7C00, // fmadd s0, s0, s29, s31
+            0x1F1E_7C3F, // fmadd s31, s1, s30, s31
+            0x1E38_0042, // fcvtzs w2, s2
+            0x1E38_0000, // fcvtzs w0, s0
+            0x1E38_03E1, // fcvtzs w1, s31
+            0x6B04_003F, // cmp w1, w4
+            0x1A84_D021, // csel w1, w1, w4, le
+            0x0AA1_7C21, // bic w1, w1, w1, asr #31
+            0x6B03_005F, // cmp w2, w3
+            0x1A83_D042, // csel w2, w2, w3, le
+            0x0AA2_7C42, // bic w2, w2, w2, asr #31
+            0x6B03_001F, // cmp w0, w3
+            0x1A83_D000, // csel w0, w0, w3, le
+            0x0AA0_7C00, // bic w0, w0, w0, asr #31
+            0x2A01_1441, // orr w1, w2, w1, lsl #5
+            0x2A00_2C20, // orr w0, w1, w0, lsl #11
+            0xD400_0001, // svc #0
+        ];
+        let run = |r: f32, g: f32, b: f32| {
+            run_a64_alu(code, |j| {
+                j.set_vector_parts(0, r.to_bits() as u64, u64::MAX);
+                j.set_vector_parts(1, g.to_bits() as u64, u64::MAX);
+                j.set_vector_parts(2, b.to_bits() as u64, u64::MAX);
+            })
+            .get_register(0) as u16
+        };
+
+        assert_eq!(run(1.0, 0.0, 0.0), 0xF800);
+        assert_eq!(run(0.0, 1.0, 0.0), 0x07E0);
+        assert_eq!(run(0.0, 0.0, 1.0), 0x001F);
+        assert_eq!(run(1.0, 1.0, 1.0), 0xFFFF);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_ext_8b_extracts_across_64_bit_operands() {
+        let code: &[u32] = &[
+            0x2E01_1883, // ext v3.8b, v4.8b, v1.8b, #3
+            0xD400_0001, // svc #0
+        ];
+        let jit = run_a64_alu(code, |jit| {
+            jit.set_vector_parts(4, u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]), u64::MAX);
+            jit.set_vector_parts(
+                1,
+                u64::from_le_bytes([8, 9, 10, 11, 12, 13, 14, 15]),
+                u64::MAX,
+            );
+        });
+
+        assert_eq!(
+            jit.get_vector_parts(3),
+            (u64::from_le_bytes([3, 4, 5, 6, 7, 8, 9, 10]), 0)
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_ldr_b_then_ucvtf_zeros_stale_vector_bits() {
+        const CODE_ADDRESS: usize = 0x1000;
+        const BYTE_ADDRESS: usize = 0x8000;
+        let code: &[u32] = &[
+            0x3D40_026D, // ldr b13, [x19]
+            0x7E21_D9AD, // ucvtf s13, s13
+            0xD400_0001, // svc #0
+        ];
+        let mut memory = vec![0u8; 0x10000];
+        for (index, word) in code.iter().enumerate() {
+            let offset = CODE_ADDRESS + index * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        memory[BYTE_ADDRESS] = 127;
+
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_memory(0, memory)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(CODE_ADDRESS as u64);
+        jit.set_sp(0xF000);
+        jit.set_register(19, BYTE_ADDRESS as u64);
+        jit.set_vector_parts(13, u64::MAX, u64::MAX);
+        let halt = run_a64_until_svc(&mut jit);
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_vector_parts(13), (127.0f32.to_bits() as u64, 0));
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_principal_component_iteration_matches_diagonal_matrix() {
+        const CODE_ADDRESS: usize = 0x1000;
+        const MATRIX_ADDRESS: usize = 0x8000;
+        let code: &[u32] = &[
+            0x1E2E_1000, // fmov s0, #1.0
+            0x2D40_781F, // ldp s31, s30, [x0]
+            0xD100_83FF, // sub sp, sp, #0x20
+            0x5280_0101, // mov w1, #8
+            0x2D41_701D, // ldp s29, s28, [x0, #8]
+            0x2D42_681B, // ldp s27, s26, [x0, #16]
+            0x1E20_4001, // fmov s1, s0
+            0x1E20_4002, // fmov s2, s0
+            0x1E20_4019, // fmov s25, s0
+            0xD503_201F, // nop
+            0x1E21_0B98, // fmul s24, s28, s1
+            0x1E21_0B63, // fmul s3, s27, s1
+            0x1E21_0BD6, // fmul s22, s30, s1
+            0x1F00_63D8, // fmadd s24, s30, s0, s24
+            0x1F00_0FA3, // fmadd s3, s29, s0, s3
+            0x1F00_5BF6, // fmadd s22, s31, s0, s22
+            0x1F02_6378, // fmadd s24, s27, s2, s24
+            0x1F02_0F43, // fmadd s3, s26, s2, s3
+            0x1F02_5BB6, // fmadd s22, s29, s2, s22
+            0x1E23_2310, // fcmpe s24, s3
+            0x1E38_4C77, // fcsel s23, s3, s24, mi
+            0x1E36_22F0, // fcmpe s23, s22
+            0x1E36_CEF7, // fcsel s23, s23, s22, gt
+            0x7100_0421, // subs w1, w1, #1
+            0x1E37_1B37, // fdiv s23, s25, s23
+            0x1E36_0AE0, // fmul s0, s23, s22
+            0x1E38_0AE1, // fmul s1, s23, s24
+            0x1E23_0AE2, // fmul s2, s23, s3
+            0x54FF_FDC1, // b.ne loop
+            0x9100_83FF, // add sp, sp, #0x20
+            0xD400_0001, // svc #0
+        ];
+
+        let mut memory = vec![0u8; 0x10000];
+        for (index, word) in code.iter().enumerate() {
+            let offset = CODE_ADDRESS + index * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let matrix = [1.0f32, 0.0, 0.0, 2.0, 0.0, 4.0];
+        for (index, value) in matrix.iter().enumerate() {
+            let offset = MATRIX_ADDRESS + index * 4;
+            memory[offset..offset + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+        }
+
+        let memory = Arc::new(Mutex::new(memory));
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0,
+            Arc::clone(&memory),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(CODE_ADDRESS as u64);
+        jit.set_sp(0xF000);
+        jit.set_register(0, MATRIX_ADDRESS as u64);
+        let halt = run_a64_until_svc(&mut jit);
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(
+            jit.get_vector_parts(0),
+            ((1.0f32 / 65536.0).to_bits() as u64, 0)
+        );
+        assert_eq!(
+            jit.get_vector_parts(1),
+            ((1.0f32 / 256.0).to_bits() as u64, 0)
+        );
+        assert_eq!(jit.get_vector_parts(2), (1.0f32.to_bits() as u64, 0));
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_weighted_covariance_matches_symmetric_points() {
+        const CODE_ADDRESS: usize = 0x1000;
+        const POINTS_ADDRESS: usize = 0x8000;
+        const WEIGHTS_ADDRESS: usize = 0x8100;
+        const RESULT_ADDRESS: usize = 0x8200;
+        let code: &[u32] = &[
+            0x7100_001F, // cmp w0, #0
+            0x5400_06ED, // b.le empty
+            0x0F00_041F, // movi v31.2s, #0
+            0xAA01_03E3, // mov x3, x1
+            0xAA02_03E4, // mov x4, x2
+            0x8B20_4840, // add x0, x2, w0, uxtw #2
+            0x1E20_43FE, // fmov s30, s31
+            0x1E20_43FD, // fmov s29, s31
+            0x1E20_43E6, // fmov s6, s31
+            0xD503_201F, // nop
+            0xBC40_4485, // ldr s5, [x4], #4
+            0xBD40_0863, // ldr s3, [x3, #8]
+            0x2CC1_9062, // ldp s2, s4, [x3], #12
+            0xEB04_001F, // cmp x0, x4
+            0x1E25_28C6, // fadd s6, s6, s5
+            0x1F03_78BE, // fmadd s30, s5, s3, s30
+            0x1F04_7CBF, // fmadd s31, s5, s4, s31
+            0x1F02_74BD, // fmadd s29, s5, s2, s29
+            0x54FF_FF01, // b.ne centroid_loop
+            0x0F01_6681, // movi v1.2s, #0x34, lsl #24
+            0x1E21_20D0, // fcmpe s6, s1
+            0x5400_004C, // b.gt normalize
+            0x1400_0006, // b covariance_init
+            0x1E2E_1000, // fmov s0, #1.0
+            0x1E26_1800, // fdiv s0, s0, s6
+            0x1E20_0BBD, // fmul s29, s29, s0
+            0x1E20_0BFF, // fmul s31, s31, s0
+            0x1E20_0BDE, // fmul s30, s30, s0
+            0x0F00_0415, // movi v21.2s, #0
+            0x1E20_42B4, // fmov s20, s21
+            0x1E20_42B3, // fmov s19, s21
+            0x1E20_42B2, // fmov s18, s21
+            0x1E20_42B1, // fmov s17, s21
+            0x1E20_42BC, // fmov s28, s21
+            0xBD40_0839, // ldr s25, [x1, #8]
+            0x2D40_683B, // ldp s27, s26, [x1]
+            0x9100_3021, // add x1, x1, #12
+            0xBC40_4458, // ldr s24, [x2], #4
+            0x1E3E_3B39, // fsub s25, s25, s30
+            0x1E3D_3B7B, // fsub s27, s27, s29
+            0x1E3F_3B5A, // fsub s26, s26, s31
+            0xEB02_001F, // cmp x0, x2
+            0x1E39_0B16, // fmul s22, s24, s25
+            0x1E3A_0B17, // fmul s23, s24, s26
+            0x1E3B_0B18, // fmul s24, s24, s27
+            0x1F1B_4AD2, // fmadd s18, s22, s27, s18
+            0x1F1A_52D4, // fmadd s20, s22, s26, s20
+            0x1F19_56D5, // fmadd s21, s22, s25, s21
+            0x1F1A_4EF3, // fmadd s19, s23, s26, s19
+            0x1F1B_46F1, // fmadd s17, s23, s27, s17
+            0x1F1B_731C, // fmadd s28, s24, s27, s28
+            0x54FF_FDE1, // b.ne covariance_loop
+            0x2D00_451C, // stp s28, s17, [x8]
+            0x2D01_4D12, // stp s18, s19, [x8, #8]
+            0x2D02_5514, // stp s20, s21, [x8, #16]
+            0xD400_0001, // svc #0
+            0xA900_7D1F, // stp xzr, xzr, [x8]
+            0xF900_091F, // str xzr, [x8, #16]
+            0xD400_0001, // svc #0
+        ];
+
+        let mut memory = vec![0u8; 0x10000];
+        for (index, word) in code.iter().enumerate() {
+            let offset = CODE_ADDRESS + index * 4;
+            memory[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let points = [1.0f32, 2.0, 3.0, 3.0, 4.0, 5.0];
+        for (index, value) in points.iter().enumerate() {
+            let offset = POINTS_ADDRESS + index * 4;
+            memory[offset..offset + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+        }
+        for (index, value) in [1.0f32, 1.0].iter().enumerate() {
+            let offset = WEIGHTS_ADDRESS + index * 4;
+            memory[offset..offset + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+        }
+
+        let memory = Arc::new(Mutex::new(memory));
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::from_shared_memory(
+            0,
+            Arc::clone(&memory),
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).expect("A64 JIT");
+        jit.set_pc(CODE_ADDRESS as u64);
+        jit.set_sp(0xF000);
+        jit.set_register(0, 2);
+        jit.set_register(1, POINTS_ADDRESS as u64);
+        jit.set_register(2, WEIGHTS_ADDRESS as u64);
+        jit.set_register(8, RESULT_ADDRESS as u64);
+        let halt = run_a64_until_svc(&mut jit);
+
+        assert!(halt.contains(HaltReason::SVC));
+        let memory = memory.lock().expect("mock memory poisoned");
+        for index in 0..6 {
+            let offset = RESULT_ADDRESS + index * 4;
+            let bits = u32::from_le_bytes(
+                memory[offset..offset + 4]
+                    .try_into()
+                    .expect("covariance result"),
+            );
+            assert_eq!(bits, 2.0f32.to_bits(), "covariance[{index}]");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a32_vmsr_vmrs_fpscr_uses_host_abi_registers() {
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::new(
+            0x1000,
+            &[
+                0xEEE1_0A10, // VMSR FPSCR, r0
+                0xEEF1_1A10, // VMRS r1, FPSCR
+                0xEF00_0000, // SVC #0
+            ],
+        )));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).expect("A32 JIT");
+        let fpscr_mode = 0x03C0_0000;
+        jit.set_register(0, fpscr_mode);
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(1) & 0x07C0_0000, fpscr_mode);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_a32_svc_with_cycle_counting_matches_callback_contract() {
+        let svc_sink = Arc::new(AtomicU32::new(u32::MAX));
+        let mut config = A32UserConfig::new(Box::new(MockCallbacks::with_svc_sink(
+            0x1000,
+            &[0xEF00_0026], // SVC #0x26
+            svc_sink.clone(),
+        )));
+        config.enable_cycle_counting = true;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::NO_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = None;
+        config.define_unpredictable_behaviour = false;
+        config.arch_version = crate::interface::a32::arch_version::ArchVersion::V8;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.hook_isb = false;
+        config.page_table = None;
+        let mut jit = A32Jit::new(config).expect("A32 JIT");
+        jit.set_register(15, 0x1000);
+        jit.set_cpsr(0x10);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(svc_sink.load(Ordering::Relaxed), 0x26);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn test_a64_array_allocation_size_sequence() {
+        let code: &[u32] = &[
+            0x5280_2608, // mov w8, #0x130
+            0x9B28_7EA9, // smull x9, w21, w8
+            0x9BC8_7E68, // umulh x8, x19, x8
+            0xEB08_03FF, // cmp xzr, x8
+            0xB27D_0128, // orr x8, x9, #8
+            0xDA9F_0100, // csinv x0, x8, xzr, eq
+            0xD400_0001, // svc #0
+        ];
+
+        for count in [1_u64, 2, 0x218] {
+            let jit = run_a64_alu(code, |j| {
+                j.set_register(19, count);
+                j.set_register(21, count);
+            });
+            assert_eq!(jit.get_register(0), count * 0x130 | 8, "count={count}");
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn test_a64_ordered_fastmem_write_preserves_reused_value() {
+        let code: &[u32] = &[
+            0x9100_52C8, // add x8, x22, #0x14
+            0x889F_FE75, // stlr w21, [x19]
+            0x9340_7EB3, // sxtw x19, w21
+            0x889F_FD15, // stlr w21, [x8]
+            0x5280_2608, // mov w8, #0x130
+            0x9B28_7EA9, // smull x9, w21, w8
+            0x9BC8_7E68, // umulh x8, x19, x8
+            0xEB08_03FF, // cmp xzr, x8
+            0xB27D_0128, // orr x8, x9, #8
+            0xDA9F_0100, // csinv x0, x8, xzr, eq
+            0xD400_0001, // svc #0
+        ];
+        let mapping = TestFastmemMapping::new(0x10_000);
+        mapping.map_u32(0x2000, 0);
+        let mut config = A64UserConfig::new(Box::new(MockCallbacks::new(0x1000, code)));
+        config.enable_cycle_counting = false;
+        config.code_cache_size = 16 * 1024 * 1024;
+        config.optimizations = OptimizationFlag::ALL_SAFE_OPTIMIZATIONS;
+        config.unsafe_optimizations = false;
+        config.global_monitor = None;
+        config.fastmem_pointer = Some(mapping.ptr.cast());
+        config.define_unpredictable_behaviour = false;
+        config.hook_hint_instructions = false;
+        config.processor_id = 0;
+        config.wall_clock_cntpct = false;
+        config.cntfrq_el0 = 600_000_000;
+        config.ctr_el0 = 0x8444_c004;
+        config.dczid_el0 = 4;
+        config.hook_data_cache_operations = false;
+        config.hook_isb = false;
+        config.tpidrro_el0 = None;
+        config.tpidr_el0 = None;
+        config.page_table = None;
+        let mut jit = A64Jit::new(config).unwrap();
+        jit.set_pc(0x1000);
+        jit.set_register(19, 0x2100);
+        jit.set_register(21, 0x60);
+        jit.set_register(22, 0x2200);
+
+        let halt = jit.run();
+
+        assert!(halt.contains(HaltReason::SVC));
+        assert_eq!(jit.get_register(0), 0x7208);
+        drop(jit);
+        drop(mapping);
+    }
+}

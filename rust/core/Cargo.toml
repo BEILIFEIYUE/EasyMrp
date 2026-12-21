@@ -1,0 +1,18 @@
+[package]
+name = "easy-mrp-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "easy_mrp_core"
+crate-type = ["staticlib"]
+
+[dependencies]
+rdynarmic = { path = "../vendor/rdynarmic" }
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = "fat"
+codegen-units = 1

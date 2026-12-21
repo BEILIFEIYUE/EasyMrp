@@ -1,0 +1,77 @@
+id = "dev.easymrp"
+name = "EasyMrp"
+version = "0.2.4"
+hosted = "gizlet.io/beilifeiyue/emrp"
+kind = "app"
+category = "game"
+subcategories = ["emulator"]
+platform = "native"
+description = "EasyMrp is a handheld emulator for Mythroad (冒泡) MRP games. It offers controller play, multiple screen resolutions, display options, remappable keys, favorites and history, and built-in Chinese Pinyin/English text input for MRP text fields. Put .mrp games in /home/EasyMrp, /media/tf1/EasyMrp or /media/tf2/EasyMrp to run them from the library."
+descriptions = { zh-CN = "EasyMrp 是一款在掌机上运行的 MRP（冒泡）游戏模拟器，支持手柄操作、多种画面分辨率与显示设置、按键映射、收藏和历史记录，并内置中文拼音/英文输入法以填写游戏内文本框。将 .mrp 游戏放入 /home/EasyMrp、/media/tf1/EasyMrp 或 /media/tf2/EasyMrp，即可在程序库中选择并运行。" }
+color = "#FFB84D"
+license = "GPL-3.0-only"
+runtime = 1
+icon = "store/icon.png"
+cover = "store/cover.jpg"
+screenshots = [
+  "store/screenshot-1-library.png",
+  "store/screenshot-2-menu.png",
+  "store/screenshot-3-display.png",
+  "store/screenshot-4-mapping.png",
+  "store/screenshot-5-home.png",
+  "store/screenshot-8-text-input.png",
+]
+
+[about]
+en = "store/about.en.md"
+zh-CN = "store/about.zh-CN.md"
+
+[[controls]]
+button = "dpad"
+action = "Menus/editor: move focus; MRP: directions"
+actions = { zh-CN = "菜单/输入框：移动焦点；MRP：方向键" }
+
+[[controls]]
+button = "a"
+action = "Menus: confirm/run; editor: type/submit; MRP: right softkey"
+actions = { zh-CN = "菜单：确认运行；输入框：输入/提交；MRP：右软键" }
+
+[[controls]]
+button = "b"
+action = "Menus: cancel/back; editor: delete; MRP: OK key"
+actions = { zh-CN = "菜单：取消返回；输入框：删除；MRP：OK 键" }
+
+[[controls]]
+button = "y"
+action = "Library: menu; editor: Chinese/EN; MRP: left softkey"
+actions = { zh-CN = "程序库：菜单；输入框：切换中/英；MRP：左软键" }
+
+[[controls]]
+button = "x"
+action = "Library: active-tab action; editor: pick Hanzi; MRP: key 0"
+actions = { zh-CN = "程序库：按标签页快捷操作；输入框：选字；MRP：0" }
+
+[[controls]]
+button = "l"
+action = "Pages/tabs/prev candidate (L1); MRP: 1, 7 (L1/L2)"
+actions = { zh-CN = "程序库/输入框：L1 上一页/上一候选；MRP：1、7" }
+
+[[controls]]
+button = "r"
+action = "Pages/tabs/next candidate (R1); MRP: 3, 9 (R1/R2)"
+actions = { zh-CN = "程序库/输入框：R1 下一页/下一候选；MRP：3、9" }
+
+[[controls]]
+button = "select"
+action = "Program menu; open text field: cancel"
+actions = { zh-CN = "程序菜单；输入框打开时：取消" }
+
+[[controls]]
+button = "start"
+action = "Return home? A exits, B keeps playing; editor: submit"
+actions = { zh-CN = "返回主页？A 退出，B 继续；输入框：提交" }
+
+[[packages]]
+target = "aarch64-unknown-linux-gnu"
+tier = "lite"
+entry = "bin/easy-mrp"

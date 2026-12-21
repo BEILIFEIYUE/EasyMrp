@@ -1,0 +1,4 @@
+Gizlet Sans is distributed under SIL Open Font License 1.1.
+It combines Atkinson Hyperlegible Next, Noto Sans CJK SC and Phosphor Icons.
+The upstream license terms and copyright notices accompany this font.
+Noto Sans CJK SC: © 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
