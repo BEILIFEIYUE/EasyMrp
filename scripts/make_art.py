@@ -123,6 +123,17 @@ def draw_round_polyline(draw: ImageDraw.ImageDraw, points: list[tuple[float, flo
 def make_icon(font_dir: Path) -> None:
     """Draw one unified EasyMrp icon: a single amber rounded tile with a dark
     speech-bubble "m" and wordmark.  No nested tile or double border."""
+    path = STORE / "icon.png"
+    if path.is_file():
+        # The Store artwork is the source of truth.  Keep it untouched and
+        # refresh the in-app 96x96 RGBA copy from the exact same image.
+        result = Image.open(path).convert("RGBA")
+        if result.size != (512, 512):
+            result = result.resize((512, 512), Image.Resampling.LANCZOS)
+        (ROOT / "assets" / "app-icon.rgba").write_bytes(
+            result.resize((96, 96), Image.Resampling.LANCZOS).convert("RGBA").tobytes())
+        print(f"Icon -> {path} (current artwork, runtime copy refreshed)")
+        return
     ss = 2
     size = 512 * ss
     backdrop = gradient((size, size), (255, 202, 108), (235, 126, 26), diagonal=True).convert("RGBA")
@@ -144,7 +155,6 @@ def make_icon(font_dir: Path) -> None:
     draw.text((size // 2, 438 * ss), "EasyMrp", font=word_font,
               fill=(22, 42, 68, 255), anchor="mm")
     result = canvas.resize((512, 512), Image.Resampling.LANCZOS)
-    path = STORE / "icon.png"
     result.save(path, optimize=True)
     # The in-app header loads this exact redrawn artwork (RGBA, 96x96).
     (ROOT / "assets" / "app-icon.rgba").write_bytes(

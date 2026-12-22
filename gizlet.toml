@@ -1,6 +1,6 @@
 id = "dev.easymrp"
 name = "EasyMrp"
-version = "0.2.4"
+version = "0.2.5"
 hosted = "gizlet.io/beilifeiyue/emrp"
 kind = "app"
 category = "game"

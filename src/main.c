@@ -67,7 +67,7 @@
 #include "header/network.h"
 #endif
 
-#define EASYMRP_VERSION "0.2.4"
+#define EASYMRP_VERSION "0.2.5"
 #define MRP_FB_WIDTH 240
 #define MRP_FB_HEIGHT 320
 #define MRP_FB_BYTES (MRP_FB_WIDTH * MRP_FB_HEIGHT * 2)
@@ -432,49 +432,18 @@ static void ui_line(Ui *ui, float x1, float y1, float x2, float y2, SDL_Color c,
     (void)px;
 }
 
-static void ui_circle(Ui *ui, float cx, float cy, float radius, SDL_Color c) {
-    float s = ui->scale;
-    int r = (int)lroundf(radius * s);
-    int ox = (int)lroundf(cx * s), oy = (int)lroundf(cy * s);
-    if (r <= 0) return;
-    set_draw_color(ui, c);
-    for (int dy = -r; dy <= r; ++dy) {
-        int half = (int)sqrtf((float)(r * r - dy * dy));
-        SDL_Rect row = {ox - half, oy + dy, half * 2 + 1, 1};
-        SDL_RenderFillRect(ui->renderer, &row);
-    }
-}
-
 static void ui_round_rect(Ui *ui, float x, float y, float w, float h, float radius, SDL_Color c) {
-    float s = ui->scale;
-    int ix = (int)lroundf(x * s), iy = (int)lroundf(y * s);
-    int iw = (int)lroundf(w * s), ih = (int)lroundf(h * s);
-    int r = (int)lroundf(radius * s);
-    if (iw <= 0 || ih <= 0) return;
-    if (r > iw / 2) r = iw / 2;
-    if (r > ih / 2) r = ih / 2;
-    if (r < 1) { fill_px(ui, ix, iy, iw, ih, c); return; }
-    set_draw_color(ui, c);
-    for (int row = 0; row < ih; ++row) {
-        int inset = 0;
-        if (row < r) {
-            float dy = (float)(r - row) - 0.5f;
-            inset = r - (int)floorf(sqrtf(fmaxf(0.0f, (float)(r * r) - dy * dy)));
-        } else if (row >= ih - r) {
-            float dy = (float)(row - (ih - r)) + 0.5f;
-            inset = r - (int)floorf(sqrtf(fmaxf(0.0f, (float)(r * r) - dy * dy)));
-        }
-        if (inset < 0) inset = 0;
-        if (inset > iw / 2) inset = iw / 2;
-        SDL_Rect line = {ix + inset, iy + row, iw - inset * 2, 1};
-        if (line.w > 0) SDL_RenderFillRect(ui->renderer, &line);
-    }
+    /* EasyMrp UI style: square-cornered rectangles everywhere.  Keep the
+     * argument in the signature so existing call sites remain compact. */
+    (void)radius;
+    ui_rect(ui, x, y, w, h, c);
 }
 
 static void ui_round_outline(Ui *ui, float x, float y, float w, float h, float radius,
                              SDL_Color border, SDL_Color fill) {
-    ui_round_rect(ui, x, y, w, h, radius, border);
-    ui_round_rect(ui, x + 1.0f, y + 1.0f, w - 2.0f, h - 2.0f, fmaxf(1.0f, radius - 1.0f), fill);
+    (void)radius;
+    ui_rect(ui, x, y, w, h, border);
+    ui_rect(ui, x + 1.0f, y + 1.0f, w - 2.0f, h - 2.0f, fill);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -565,6 +534,7 @@ static bool ui_load_app_icon(Ui *ui, const App *app) {
         if (ui->app_icon) {
             ok = SDL_UpdateTexture(ui->app_icon, NULL, pixels, w * 4) == 0;
             SDL_SetTextureBlendMode(ui->app_icon, SDL_BLENDMODE_BLEND);
+            SDL_SetTextureScaleMode(ui->app_icon, SDL_ScaleModeLinear);
         } else ok = false;
     }
     free(pixels);
@@ -697,6 +667,14 @@ static float ui_text_width(Ui *ui, float size, const char *text) {
     int px = (int)lroundf(size * ui->scale);
     TextTexture *entry = text_get(ui, text, px, color_rgba(255, 255, 255, 255));
     return entry ? (float)entry->width / ui->scale : 0.0f;
+}
+
+static float ui_text_height(Ui *ui, float size, const char *text) {
+    if (!text || !*text || !ui->font_ready) return 0.0f;
+    if (size < 24.0f) size = 24.0f;
+    int px = (int)lroundf(size * ui->scale);
+    TextTexture *entry = text_get(ui, text, px, color_rgba(255, 255, 255, 255));
+    return entry ? (float)entry->height / ui->scale : 0.0f;
 }
 
 static float ui_text_bold(Ui *ui, float x, float y, float size, SDL_Color color, const char *text) {
@@ -998,9 +976,6 @@ static void render_background(Ui *ui) {
         set_draw_color(ui, c);
         SDL_RenderFillRect(ui->renderer, &row);
     }
-    ui_circle(ui, ui->vw - 70.0f, 46.0f, 185.0f, color_rgba(255, 184, 77, 10));
-    ui_circle(ui, ui->vw - 70.0f, 46.0f, 110.0f, color_rgba(255, 184, 77, 7));
-    ui_circle(ui, 42.0f, ui->vh - 24.0f, 210.0f, color_rgba(83, 216, 179, 7));
     for (float dy = 18.0f; dy < ui->vh; dy += 26.0f) {
         for (float dx = 18.0f; dx < ui->vw; dx += 26.0f) {
             ui_rect(ui, dx, dy, 1.6f, 1.6f, color_rgba(132, 164, 204, 17));
@@ -1071,14 +1046,17 @@ static const char *text_zh_or_en(bool english, const char *zh, const char *en) {
 static void draw_header(Ui *ui, bool english) {
     float left = content_left(ui);
     float right = content_right(ui);
-    draw_logo(ui, left, 12.0f, 44.0f);
-    ui_text_bold(ui, left + 54.0f, 11.0f, 32.0f, PAL.text, "EasyMrp");
+    float logo_y = 12.0f, logo_size = 44.0f;
+    draw_logo(ui, left, logo_y, logo_size);
+    float title_h = ui_text_height(ui, 32.0f, "EasyMrp");
+    float title_y = logo_y + (logo_size - title_h) * 0.5f;
+    ui_text_bold(ui, left + logo_size + 12.0f, title_y, 32.0f, PAL.text, "EasyMrp");
     char badge[32];
     snprintf(badge, sizeof(badge), "v%s", EASYMRP_VERSION);
     float bw = ui_text_width(ui, 24.0f, badge) + 24.0f;
-    ui_round_outline(ui, right - bw, 15.0f, bw, 36.0f, 14.0f, color_rgba(66, 88, 120, 255),
+    ui_round_outline(ui, right - bw, 16.0f, bw, 36.0f, 0.0f, color_rgba(66, 88, 120, 255),
                      color_rgba(20, 35, 55, 235));
-    ui_text_center(ui, right - bw * 0.5f, 17.0f, 24.0f, PAL.accent_soft, badge);
+    ui_text_center(ui, right - bw * 0.5f, 18.0f, 24.0f, PAL.accent_soft, badge);
     (void)english;
 }
 
@@ -1148,7 +1126,7 @@ static void render_library(Ui *ui, App *app) {
     float footer_y = 438.0f;
     float list_y = 118.0f;
     float list_bottom = footer_y - 8.0f;
-    const float row_h = 72.0f, gap = 4.0f;
+    const float row_h = 72.0f, gap = 6.0f;
     int total = app->programs.count;
     int capacity = (int)((list_bottom - list_y + gap) / (row_h + gap));
     if (capacity < 1) capacity = 1;
@@ -1308,7 +1286,7 @@ static void render_overlay_display(Ui *ui, App *app) {
     ui_text(ui, x + 25.0f, y + 64.0f, 24.0f, PAL.muted,
             text_zh_or_en(en, "更改立即生效并自动保存", "Changes apply immediately and are saved"));
 
-    float rows_y = y + 100.0f, row_h = 58.0f, gap = 4.0f, rx = x + 20.0f, rw = w - 40.0f;
+    float rows_y = y + 100.0f, row_h = 58.0f, gap = 6.0f, rx = x + 20.0f, rw = w - 40.0f;
     for (int field = 0; field < DISPLAY_FIELD_COUNT; ++field) {
         float ry = rows_y + field * (row_h + gap);
         bool selected = logic->display_focus == field;
@@ -1342,7 +1320,7 @@ static void render_overlay_display(Ui *ui, App *app) {
                  view.rotated_width, view.rotated_height,
                  settings_mode_label(app->settings.mode, en));
     }
-    ui_text_ellipsis(ui, x + 24.0f, rows_y + 250.0f, 24.0f, PAL.mint, summary, w - 48.0f);
+    ui_text_ellipsis(ui, x + 24.0f, rows_y + 260.0f, 24.0f, PAL.mint, summary, w - 48.0f);
     Hint hints[] = {
         {"十字键", text_zh_or_en(en, "选择", "Select")},
         {"左右 / A", text_zh_or_en(en, "更改", "Change")},
@@ -1388,7 +1366,7 @@ static void render_overlay_mapping(Ui *ui, App *app) {
             text_zh_or_en(en, "只影响 MRP；模拟器菜单按键固定", "MRP only · emulator menus stay fixed"));
 
     const int visible = 8;
-    const float row_h = 36.0f, gap = 2.0f;
+    const float row_h = 35.0f, gap = 5.0f;
     float list_y = y + 94.0f;
     int first = logic_mapping_visible_first(logic, visible);
     for (int row = 0; row < visible; ++row) {
@@ -1436,7 +1414,7 @@ static void render_overlay_picker(Ui *ui, App *app) {
     ui_text_ellipsis(ui, x + 25.0f, y + 64.0f, 24.0f, PAL.muted, subtitle, w - 50.0f);
 
     const int visible = 8;
-    const float row_h = 36.0f, gap = 2.0f;
+    const float row_h = 35.0f, gap = 5.0f;
     float list_y = y + 102.0f;
     int first = logic_picker_visible_first(logic, visible);
     int assigned = settings_selected_mapping(&app->settings, logic->mapping_focus);
@@ -3580,7 +3558,8 @@ static void render_spinner(Ui *ui, float cx, float cy, float radius, Uint64 now)
         float angle = ((float)i / (float)DOTS) * full - phase;
         SDL_Color color = color_lerp(color_rgba(53, 76, 106, 220), PAL.accent, t * t);
         float dot = 3.2f + 2.2f * t;
-        ui_circle(ui, cx + cosf(angle) * radius, cy + sinf(angle) * radius, dot, color);
+        ui_rect(ui, cx + cosf(angle) * radius - dot, cy + sinf(angle) * radius - dot,
+                dot * 2.0f, dot * 2.0f, color);
     }
     ui_text_bold_center(ui, cx, cy - 18.0f, 26.0f, PAL.accent_soft, "MRP");
 }
